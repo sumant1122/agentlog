@@ -1,5 +1,7 @@
 # AgentLog
 
+[![CI](https://github.com/sumant1122/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/sumant1122/agentlog/actions/workflows/ci.yml)
+
 A simple, lightweight Kafka-like messaging system designed for AI agents, using JSONL append-only logs as the storage format.
 
 ## Philosophy
