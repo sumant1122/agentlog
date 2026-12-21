@@ -370,3 +370,109 @@ func TestAwaitLiveAndTimeout(t *testing.T) {
 		t.Fatal("timed out waiting for live await goroutine")
 	}
 }
+
+func TestAuthMiddlewareAndHealthz(t *testing.T) {
+	srv, _ := newTestServer(t)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(AuthMiddleware("secret-token", mux))
+	t.Cleanup(ts.Close)
+
+	// /healthz is unauthenticated.
+	hz, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	hz.Body.Close()
+	if hz.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /healthz, got %d", hz.StatusCode)
+	}
+
+	// Protected endpoint without token -> 401.
+	unauth, err := http.Get(ts.URL + "/topics")
+	if err != nil {
+		t.Fatalf("unauth /topics: %v", err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauth.StatusCode)
+	}
+
+	// With valid Bearer token -> 200.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/topics", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	authed, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authed /topics: %v", err)
+	}
+	authed.Body.Close()
+	if authed.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid token, got %d", authed.StatusCode)
+	}
+}
+
+func TestQueueEndpointsClaimAckNackDLQ(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	publishEvent(t, ts.URL, "jobs", events.Event{Type: "work"})
+
+	claim := func() (int, int64, int) {
+		resp, err := http.Post(
+			ts.URL+"/topics/jobs/groups/workers/claim",
+			"application/json",
+			strings.NewReader(`{"lease":"10s","max_retries":2}`),
+		)
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNoContent {
+			return resp.StatusCode, 0, 0
+		}
+		var out struct {
+			Event   events.Event `json:"event"`
+			Attempt int          `json:"attempt"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out.Event.Offset, out.Attempt
+	}
+
+	st, off, att := claim()
+	if st != http.StatusOK || off != 1 || att != 1 {
+		t.Fatalf("claim 1: status=%d off=%d att=%d", st, off, att)
+	}
+
+	// Nack once -> requeued.
+	n1, err := http.Post(ts.URL+"/topics/jobs/groups/workers/nack", "application/json", strings.NewReader(`{"offset":1,"reason":"retry"}`))
+	if err != nil {
+		t.Fatalf("nack 1: %v", err)
+	}
+	n1.Body.Close()
+	if n1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on nack 1, got %d", n1.StatusCode)
+	}
+
+	// Claim again -> attempt 2, then nack -> dead_lettered.
+	st2, off2, att2 := claim()
+	if st2 != http.StatusOK || off2 != 1 || att2 != 2 {
+		t.Fatalf("claim 2: status=%d off=%d att=%d", st2, off2, att2)
+	}
+	n2, err := http.Post(ts.URL+"/topics/jobs/groups/workers/nack", "application/json", strings.NewReader(`{"offset":1,"reason":"boom"}`))
+	if err != nil {
+		t.Fatalf("nack 2: %v", err)
+	}
+	var nackOut struct {
+		Status   string `json:"status"`
+		DLQTopic string `json:"dlq_topic"`
+	}
+	_ = json.NewDecoder(n2.Body).Decode(&nackOut)
+	n2.Body.Close()
+	if nackOut.Status != "dead_lettered" || nackOut.DLQTopic != "jobs.dlq" {
+		t.Fatalf("unexpected nack 2: %+v", nackOut)
+	}
+
+	// Queue is now empty -> 204.
+	if st3, _, _ := claim(); st3 != http.StatusNoContent {
+		t.Fatalf("expected 204 when empty, got %d", st3)
+	}
+}

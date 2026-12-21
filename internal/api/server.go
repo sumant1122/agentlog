@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/agentlog/agentlog/internal/broker"
 	"github.com/agentlog/agentlog/internal/log"
 	"github.com/agentlog/agentlog/internal/offsets"
+	"github.com/agentlog/agentlog/internal/queue"
 	"github.com/agentlog/agentlog/pkg/events"
 )
 
@@ -38,6 +41,7 @@ type Server struct {
 	engine            *log.FileEventLog
 	broker            *broker.Broker
 	offsets           *offsets.Tracker
+	queue             *queue.Manager
 	keepaliveInterval time.Duration
 }
 
@@ -46,8 +50,39 @@ func NewServer(engine *log.FileEventLog, b *broker.Broker, tracker *offsets.Trac
 		engine:            engine,
 		broker:            b,
 		offsets:           tracker,
+		queue:             queue.NewManager(engine, b, tracker),
 		keepaliveInterval: defaultKeepaliveEvery,
 	}
+}
+
+func (s *Server) Queue() *queue.Manager {
+	return s.queue
+}
+
+// AuthMiddleware enforces Bearer token auth when token is non-empty.
+// GET /healthz is always exempt so orchestrators can probe liveness.
+func AuthMiddleware(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	expected := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expected) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="agentlog"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) HandleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) SetKeepaliveInterval(d time.Duration) {
@@ -496,7 +531,104 @@ func (s *Server) HandleCommitOffset(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) HandleClaim(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	group := r.PathValue("group")
+
+	var req struct {
+		Lease      string `json:"lease"`
+		MaxRetries int    `json:"max_retries"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+	}
+
+	leaseDur := queue.DefaultLease
+	if req.Lease != "" {
+		parsed, err := time.ParseDuration(req.Lease)
+		if err != nil || parsed <= 0 {
+			http.Error(w, "invalid lease duration", http.StatusBadRequest)
+			return
+		}
+		leaseDur = parsed
+	}
+
+	res, err := s.queue.Claim(topic, group, leaseDur, req.MaxRetries)
+	if err != nil {
+		if err := events.ValidateName(topic); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := events.ValidateName(group); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if res == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) HandleAck(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	group := r.PathValue("group")
+
+	var req struct {
+		Offset *int64 `json:"offset"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Offset == nil {
+		http.Error(w, "invalid json: expected {\"offset\": <integer>}", http.StatusBadRequest)
+		return
+	}
+	if err := s.queue.Ack(topic, group, *req.Offset); err != nil {
+		if strings.Contains(err.Error(), "not in flight") {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"topic":  topic,
+		"group":  group,
+		"offset": *req.Offset,
+		"status": "acked",
+	})
+}
+
+func (s *Server) HandleNack(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	group := r.PathValue("group")
+
+	var req struct {
+		Offset *int64 `json:"offset"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Offset == nil {
+		http.Error(w, "invalid json: expected {\"offset\": <integer>, \"reason\": \"...\"}", http.StatusBadRequest)
+		return
+	}
+	res, err := s.queue.Nack(topic, group, *req.Offset, req.Reason)
+	if err != nil {
+		if strings.Contains(err.Error(), "not in flight") {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /healthz", s.HandleHealthz)
 	mux.HandleFunc("GET /topics", s.HandleListTopics)
 	mux.HandleFunc("GET /topics/{topic}/info", s.HandleTopicInfo)
 	mux.HandleFunc("POST /topics/{topic}/events", s.HandlePublish)
@@ -505,4 +637,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /topics/{topic}/await", s.HandleAwait)
 	mux.HandleFunc("GET /topics/{topic}/groups/{group}/offset", s.HandleGetOffset)
 	mux.HandleFunc("POST /topics/{topic}/groups/{group}/offset", s.HandleCommitOffset)
+	mux.HandleFunc("POST /topics/{topic}/groups/{group}/claim", s.HandleClaim)
+	mux.HandleFunc("POST /topics/{topic}/groups/{group}/ack", s.HandleAck)
+	mux.HandleFunc("POST /topics/{topic}/groups/{group}/nack", s.HandleNack)
 }

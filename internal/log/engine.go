@@ -16,6 +16,13 @@ import (
 	"github.com/agentlog/agentlog/pkg/events"
 )
 
+const defaultIndexInterval = 64
+
+type indexEntry struct {
+	offset int64
+	pos    int64
+}
+
 type TopicInfo struct {
 	Name         string `json:"name"`
 	LatestOffset int64  `json:"latest_offset"`
@@ -34,6 +41,10 @@ type FileEventLog struct {
 	mu  sync.Mutex
 	// Cache of offsets for fast append
 	offsets map[string]int64
+	// Cache of byte size (append position) per topic for sparse indexing
+	fileSizes map[string]int64
+	// Sparse offset -> byte position index per topic
+	indexes map[string][]indexEntry
 	// Cache of idempotency keys -> assigned offset per topic
 	idempotency map[string]map[string]int64
 	// Open append file handles per topic
@@ -50,6 +61,8 @@ func NewFileEventLog(dir string) (*FileEventLog, error) {
 	return &FileEventLog{
 		dir:         dir,
 		offsets:     make(map[string]int64),
+		fileSizes:   make(map[string]int64),
+		indexes:     make(map[string][]indexEntry),
 		idempotency: make(map[string]map[string]int64),
 		writers:     make(map[string]*os.File),
 		topicLocks:  make(map[string]*sync.RWMutex),
@@ -109,12 +122,21 @@ func (l *FileEventLog) getWriter(topic string) (*os.File, error) {
 }
 
 func forEachJSONLLine(r io.Reader, fn func(line []byte) (stop bool, err error)) error {
+	return forEachJSONLLineWithPos(r, func(_ int64, line []byte) (bool, error) {
+		return fn(line)
+	})
+}
+
+func forEachJSONLLineWithPos(r io.Reader, fn func(pos int64, line []byte) (stop bool, err error)) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
+	var pos int64
 	for {
 		line, err := reader.ReadBytes('\n')
+		linePos := pos
+		pos += int64(len(line))
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			stop, cbErr := fn(trimmed)
+			stop, cbErr := fn(linePos, trimmed)
 			if cbErr != nil {
 				return cbErr
 			}
@@ -131,6 +153,29 @@ func forEachJSONLLine(r io.Reader, fn func(line []byte) (stop bool, err error)) 
 	}
 }
 
+func (l *FileEventLog) seekPosForOffset(topic string, target int64) int64 {
+	l.mu.Lock()
+	idx := l.indexes[topic]
+	l.mu.Unlock()
+	if len(idx) == 0 || target <= 0 {
+		return 0
+	}
+	// Binary search for the last entry with entry.offset <= target.
+	lo, hi := 0, len(idx)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if idx[mid].offset <= target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return idx[lo-1].pos
+}
+
 func (l *FileEventLog) hydrateTopicLocked(topic string) (int64, map[string]int64, error) {
 	l.mu.Lock()
 	offset, hasOffset := l.offsets[topic]
@@ -141,7 +186,10 @@ func (l *FileEventLog) hydrateTopicLocked(topic string) (int64, map[string]int64
 	}
 
 	keys = make(map[string]int64)
+	var idx []indexEntry
 	var lastOffset int64
+	var fileSize int64
+	var lineCount int64
 
 	file, err := os.Open(l.filePath(topic))
 	if err != nil {
@@ -150,7 +198,10 @@ func (l *FileEventLog) hydrateTopicLocked(topic string) (int64, map[string]int64
 		}
 	} else {
 		defer file.Close()
-		err = forEachJSONLLine(file, func(line []byte) (bool, error) {
+		if stat, statErr := file.Stat(); statErr == nil {
+			fileSize = stat.Size()
+		}
+		err = forEachJSONLLineWithPos(file, func(pos int64, line []byte) (bool, error) {
 			var e events.Event
 			if jsonErr := json.Unmarshal(line, &e); jsonErr == nil {
 				if e.Offset > lastOffset {
@@ -159,6 +210,10 @@ func (l *FileEventLog) hydrateTopicLocked(topic string) (int64, map[string]int64
 				if e.IdempotencyKey != "" {
 					keys[e.IdempotencyKey] = e.Offset
 				}
+				if lineCount%defaultIndexInterval == 0 {
+					idx = append(idx, indexEntry{offset: e.Offset, pos: pos})
+				}
+				lineCount++
 			}
 			return false, nil
 		})
@@ -169,6 +224,8 @@ func (l *FileEventLog) hydrateTopicLocked(topic string) (int64, map[string]int64
 
 	l.mu.Lock()
 	l.offsets[topic] = lastOffset
+	l.fileSizes[topic] = fileSize
+	l.indexes[topic] = idx
 	l.idempotency[topic] = keys
 	l.mu.Unlock()
 
@@ -230,13 +287,25 @@ func (l *FileEventLog) AppendWithStatus(topic string, event events.Event) (int64
 	}
 
 	l.mu.Lock()
+	writePos := l.fileSizes[topic]
 	l.offsets[topic] = event.Offset
+	l.fileSizes[topic] = writePos + int64(len(data))
+	if (event.Offset-1)%defaultIndexInterval == 0 {
+		l.indexes[topic] = append(l.indexes[topic], indexEntry{offset: event.Offset, pos: writePos})
+	}
 	if event.IdempotencyKey != "" {
 		l.idempotency[topic][event.IdempotencyKey] = event.Offset
 	}
 	l.mu.Unlock()
 
 	return event.Offset, false, nil
+}
+
+// IndexLen returns the number of sparse index entries currently cached for a topic.
+func (l *FileEventLog) IndexLen(topic string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.indexes[topic])
 }
 
 // GetTopicInfo returns metadata for a single topic (zeros if it does not yet exist).
@@ -323,6 +392,12 @@ func (l *FileEventLog) StreamFromFiltered(topic string, offset int64, limit int,
 		return err
 	}
 	defer file.Close()
+
+	if seekPos := l.seekPosForOffset(topic, offset); seekPos > 0 {
+		if _, err := file.Seek(seekPos, io.SeekStart); err != nil {
+			return err
+		}
+	}
 
 	count := 0
 	return forEachJSONLLine(file, func(line []byte) (bool, error) {

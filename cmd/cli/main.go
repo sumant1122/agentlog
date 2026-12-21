@@ -16,6 +16,23 @@ import (
 	"github.com/agentlog/agentlog/pkg/events"
 )
 
+type authTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (a authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if a.token != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+a.token)
+	}
+	base := a.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
 func defaultServerURL() string {
 	if v := strings.TrimSpace(os.Getenv("AGENTLOG_URL")); v != "" {
 		return strings.TrimRight(v, "/")
@@ -24,6 +41,9 @@ func defaultServerURL() string {
 }
 
 func main() {
+	if token := os.Getenv("AGENTLOG_TOKEN"); token != "" {
+		http.DefaultClient = &http.Client{Transport: authTransport{token: token}}
+	}
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)

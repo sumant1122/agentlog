@@ -5,7 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,36 +19,57 @@ import (
 	"github.com/agentlog/agentlog/internal/offsets"
 )
 
+func requestLogger(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		logger.Info("http_request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"remote", r.RemoteAddr,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+	})
+}
+
 func main() {
 	port := flag.Int("port", 8080, "port to listen on")
 	dataDir := flag.String("data", "data", "data directory")
 	syncWrites := flag.Bool("sync", true, "fsync topic log file after each append")
+	token := flag.String("token", os.Getenv("AGENTLOG_TOKEN"), "optional bearer token for API auth (env: AGENTLOG_TOKEN)")
 	flag.Parse()
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
 
 	topicsDir := filepath.Join(*dataDir, "topics")
 	if err := os.MkdirAll(topicsDir, 0755); err != nil {
-		log.Fatalf("failed to create topics dir: %v", err)
+		logger.Error("failed to create topics dir", "err", err)
+		os.Exit(1)
 	}
 
 	offsetsDir := filepath.Join(*dataDir, "offsets")
 	if err := os.MkdirAll(offsetsDir, 0755); err != nil {
-		log.Fatalf("failed to create offsets dir: %v", err)
+		logger.Error("failed to create offsets dir", "err", err)
+		os.Exit(1)
 	}
 
 	logEngine, err := engine.NewFileEventLog(topicsDir)
 	if err != nil {
-		log.Fatalf("failed to init log engine: %v", err)
+		logger.Error("failed to init log engine", "err", err)
+		os.Exit(1)
 	}
 	logEngine.SetSyncWrites(*syncWrites)
 	defer func() {
 		if err := logEngine.Close(); err != nil {
-			log.Printf("error closing log engine: %v", err)
+			logger.Error("error closing log engine", "err", err)
 		}
 	}()
 
 	offsetTracker, err := offsets.NewTracker(offsetsDir)
 	if err != nil {
-		log.Fatalf("failed to init offsets tracker: %v", err)
+		logger.Error("failed to init offsets tracker", "err", err)
+		os.Exit(1)
 	}
 
 	eventBroker := broker.NewBroker()
@@ -58,9 +79,11 @@ func main() {
 	mux := http.NewServeMux()
 	server.RegisterRoutes(mux)
 
+	handler := requestLogger(logger, api.AuthMiddleware(*token, mux))
+
 	httpServer := &http.Server{
 		Addr:              fmt.Sprintf(":%d", *port),
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -69,18 +92,23 @@ func main() {
 
 	go func() {
 		<-ctx.Done()
-		log.Println("shutting down agentlog server...")
+		logger.Info("shutting down agentlog server")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			log.Printf("graceful shutdown error: %v", err)
+			logger.Error("graceful shutdown error", "err", err)
 		}
 	}()
 
-	fmt.Printf("Starting agentlog server on :%d\n", *port)
-	fmt.Printf("Data directory: %s\n", *dataDir)
+	logger.Info("starting agentlog server",
+		"port", *port,
+		"data_dir", *dataDir,
+		"sync_writes", *syncWrites,
+		"auth_enabled", *token != "",
+	)
 
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("server failed: %v", err)
+		logger.Error("server failed", "err", err)
+		os.Exit(1)
 	}
 }

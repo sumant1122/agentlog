@@ -204,3 +204,54 @@ func TestIdempotencyAndTopicListing(t *testing.T) {
 		t.Fatalf("unexpected tasks info: %+v", topics[1])
 	}
 }
+
+func TestSparseOffsetIndexSeek(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	l.SetSyncWrites(false)
+	t.Cleanup(func() { _ = l.Close() })
+
+	const total = 200
+	for i := 1; i <= total; i++ {
+		if _, err := l.Append("indexed", events.Event{Type: "item", Payload: i}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	if gotIdx := l.IndexLen("indexed"); gotIdx < 3 {
+		t.Fatalf("expected >= 3 sparse index entries for %d events, got %d", total, gotIdx)
+	}
+
+	got, err := l.ReadFrom("indexed", 195)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if len(got) != 6 || got[0].Offset != 195 || got[5].Offset != 200 {
+		t.Fatalf("unexpected tail events after seek: %+v", got)
+	}
+
+	// Reopen to confirm hydration rebuilds the sparse index accurately.
+	_ = l.Close()
+	l2, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = l2.Close() })
+
+	if _, err := l2.GetTopicInfo("indexed"); err != nil {
+		t.Fatalf("GetTopicInfo: %v", err)
+	}
+	if gotIdx := l2.IndexLen("indexed"); gotIdx < 3 {
+		t.Fatalf("expected hydrated index entries >= 3, got %d", gotIdx)
+	}
+	got2, err := l2.ReadFrom("indexed", 130)
+	if err != nil {
+		t.Fatalf("ReadFrom after reopen: %v", err)
+	}
+	if len(got2) != 71 || got2[0].Offset != 130 || got2[len(got2)-1].Offset != 200 {
+		t.Fatalf("unexpected events after reopen seek: len=%d first=%d last=%d", len(got2), got2[0].Offset, got2[len(got2)-1].Offset)
+	}
+}
