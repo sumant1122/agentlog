@@ -1,0 +1,650 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AgentLog — Live Event Bus &amp; Trace Explorer</title>
+  <style>
+    :root {
+      --bg-light: #f6f7f9;
+      --bg-dark: #0f1115;
+      --surface-light: #ffffff;
+      --surface-dark: #161920;
+      --surface-alt-light: #eef1f5;
+      --surface-alt-dark: #1e222b;
+      --border-light: #d9dee6;
+      --border-dark: #2a2f3b;
+      --text-light: #15181e;
+      --text-dark: #e6e9ef;
+      --muted-light: #5c6472;
+      --muted-dark: #939cad;
+      --accent-light: #2563eb;
+      --accent-dark: #60a5fa;
+      --ok-light: #15803d;
+      --ok-dark: #4ade80;
+      --warn-light: #b45309;
+      --warn-dark: #fbbf24;
+      --err-light: #b91c1c;
+      --err-dark: #f87171;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --err: var(--err-light);
+      color-scheme: light dark;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --err: var(--err-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --err: light-dark(var(--err-light), var(--err-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: grid;
+      grid-template-rows: 52px 1fr;
+    }
+    code, pre, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+    .status {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .status.live .dot { background: var(--ok); }
+    .status.live { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+    .status.err .dot { background: var(--err); }
+    .status.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }
+    .spacer { flex: 1; }
+    input, button, textarea {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+    }
+    input:focus, textarea:focus, button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    button { cursor: pointer; background: var(--surface); }
+    button:hover { background: var(--surface-alt); }
+    button.primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; }
+    .layout {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      min-height: 0;
+    }
+    aside {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px;
+      gap: 14px;
+    }
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 0 0 6px 0;
+    }
+    .topic-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 100%;
+      text-align: left;
+      padding: 7px 9px;
+      margin-bottom: 4px;
+      border: 1px solid transparent;
+      background: transparent;
+    }
+    .topic-item.active {
+      background: var(--surface-alt);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .badge.lag { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+    .group-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      padding: 4px 2px;
+      border-bottom: 1px dashed var(--border);
+    }
+    main {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      padding: 12px 16px;
+      gap: 10px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .tablist {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab {
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      padding: 7px 12px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .tab[aria-selected="true"] {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      font-weight: 600;
+    }
+    .panel {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .panel[hidden] { display: none; }
+    .event-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 13px;
+    }
+    .event-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .event-type { color: var(--accent); font-weight: 600; }
+    .event-payload {
+      margin: 0;
+      font-size: 12px;
+      background: var(--surface-alt);
+      padding: 6px 8px;
+      border-radius: 6px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .trace-group {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .trace-header {
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 8px;
+      color: var(--accent);
+    }
+    .trace-node {
+      border-left: 2px solid var(--border);
+      padding: 4px 0 4px 10px;
+      margin: 4px 0;
+      font-size: 12px;
+    }
+    details.publish-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+    }
+    details.publish-box summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .publish-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .publish-grid textarea { grid-column: 1 / -1; min-height: 60px; font-family: ui-monospace, monospace; }
+    .empty { color: var(--muted); font-size: 13px; padding: 20px 4px; text-align: center; }
+    @media (max-width: 780px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { max-height: 180px; border-right: none; border-bottom: 1px solid var(--border); }
+      .publish-grid { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand mono">agentlog</span>
+    <span id="connStatus" class="status" aria-live="polite">
+      <span class="dot"></span>
+      <span id="connText">idle</span>
+    </span>
+    <span class="spacer"></span>
+    <input id="tokenInput" type="password" placeholder="Bearer token (optional)" aria-label="Bearer token" style="width:190px">
+    <button id="refreshBtn" type="button">Refresh</button>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div>
+        <h2 class="section-title">Topics</h2>
+        <div id="topicsList" class="mono"></div>
+      </div>
+      <div>
+        <h2 class="section-title">Consumer Groups</h2>
+        <div id="groupsList" class="mono"></div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="toolbar">
+        <input id="filterType" type="text" placeholder="type filter" aria-label="Filter by type" style="width:140px">
+        <input id="filterProducer" type="text" placeholder="producer filter" aria-label="Filter by producer" style="width:140px">
+        <input id="filterTrace" type="text" placeholder="trace_id filter" aria-label="Filter by trace_id" style="width:160px">
+        <button id="applyFilterBtn" type="button" class="primary">Apply &amp; Stream</button>
+        <button id="clearBtn" type="button">Clear view</button>
+      </div>
+
+      <div class="tablist" role="tablist" aria-label="Event views">
+        <button id="tabStream" class="tab" role="tab" aria-selected="true" aria-controls="panelStream" type="button">Live Stream</button>
+        <button id="tabTrace" class="tab" role="tab" aria-selected="false" aria-controls="panelTrace" type="button">Trace Tree</button>
+      </div>
+
+      <section id="panelStream" class="panel" role="tabpanel" aria-labelledby="tabStream"></section>
+      <section id="panelTrace" class="panel" role="tabpanel" aria-labelledby="tabTrace" hidden></section>
+
+      <details class="publish-box">
+        <summary>Publish event</summary>
+        <form id="publishForm" class="publish-grid">
+          <input id="pubTopic" type="text" placeholder="topic" required>
+          <input id="pubType" type="text" placeholder="type (e.g. task_created)" required>
+          <input id="pubProducer" type="text" placeholder="producer" value="ui">
+          <input id="pubTrace" type="text" placeholder="trace_id (optional)">
+          <input id="pubParent" type="text" placeholder="parent_id (optional)">
+          <input id="pubKey" type="text" placeholder="idempotency_key (optional)">
+          <button type="submit" class="primary" style="grid-column: span 2">Send Event</button>
+          <textarea id="pubPayload" placeholder='{"hello": "world"}'>{}</textarea>
+        </form>
+        <div id="pubMsg" class="mono" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
+      </details>
+    </main>
+  </div>
+
+  <script>
+    const state = {
+      topic: "",
+      events: [],
+      seen: new Set(),
+      abort: null,
+      token: sessionStorage.getItem("agentlog_token") || "",
+    };
+
+    const $ = (id) => document.getElementById(id);
+    $("tokenInput").value = state.token;
+
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      if (state.token) h["Authorization"] = "Bearer " + state.token;
+      return h;
+    }
+
+    function setStatus(kind, text) {
+      const el = $("connStatus");
+      el.className = "status" + (kind ? " " + kind : "");
+      $("connText").textContent = text;
+    }
+
+    function formatTime(ts) {
+      if (!ts) return "";
+      const ms = ts > 1e12 ? ts : ts * 1000;
+      return new Date(ms).toLocaleTimeString();
+    }
+
+    function el(tag, cls, text) {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    async function loadTopics() {
+      const list = $("topicsList");
+      list.replaceChildren();
+      try {
+        const res = await fetch("/topics", { headers: authHeaders() });
+        if (!res.ok) {
+          setStatus("err", res.status === 401 ? "auth required" : "error " + res.status);
+          list.appendChild(el("div", "empty", res.status === 401 ? "Enter bearer token" : "Failed to load"));
+          return;
+        }
+        const data = await res.json();
+        const topics = data.topics || [];
+        if (!topics.length) {
+          list.appendChild(el("div", "empty", "No topics yet"));
+          return;
+        }
+        if (!state.topic || !topics.some((t) => t.name === state.topic)) {
+          state.topic = topics[0].name;
+          $("pubTopic").value = state.topic;
+        }
+        for (const t of topics) {
+          const btn = el("button", "topic-item" + (t.name === state.topic ? " active" : ""));
+          btn.type = "button";
+          btn.appendChild(el("span", "", t.name));
+          btn.appendChild(el("span", "badge", "#" + t.latest_offset));
+          btn.addEventListener("click", () => selectTopic(t.name));
+          list.appendChild(btn);
+        }
+        await loadTopicInfo(state.topic);
+      } catch (e) {
+        setStatus("err", "offline");
+      }
+    }
+
+    async function loadTopicInfo(topic) {
+      const box = $("groupsList");
+      box.replaceChildren();
+      if (!topic) return;
+      try {
+        const res = await fetch(`/topics/${encodeURIComponent(topic)}/info`, { headers: authHeaders() });
+        if (!res.ok) return;
+        const info = await res.json();
+        const groups = Object.entries(info.groups || {});
+        if (!groups.length) {
+          box.appendChild(el("div", "empty", "No committed groups"));
+          return;
+        }
+        for (const [name, g] of groups) {
+          const row = el("div", "group-row");
+          row.appendChild(el("span", "", name));
+          row.appendChild(el("span", "badge" + (g.lag > 0 ? " lag" : ""), `off ${g.offset} / lag ${g.lag}`));
+          box.appendChild(row);
+        }
+      } catch (_) {}
+    }
+
+    function selectTopic(name) {
+      state.topic = name;
+      $("pubTopic").value = name;
+      loadTopics();
+      connectStream();
+    }
+
+    function renderStream() {
+      const panel = $("panelStream");
+      panel.replaceChildren();
+      if (!state.events.length) {
+        panel.appendChild(el("div", "empty", state.topic ? "No events yet on " + state.topic : "Select a topic"));
+        return;
+      }
+      const items = [...state.events].reverse();
+      for (const e of items) {
+        const card = el("article", "event-card");
+        const meta = el("div", "event-meta mono");
+        meta.appendChild(el("span", "badge", "#" + e.offset));
+        meta.appendChild(el("span", "event-type", e.type || "event"));
+        if (e.producer) meta.appendChild(el("span", "", "by " + e.producer));
+        if (e.trace_id) meta.appendChild(el("span", "badge", "trace:" + e.trace_id));
+        if (e.parent_id) meta.appendChild(el("span", "badge", "parent:" + e.parent_id));
+        meta.appendChild(el("span", "", formatTime(e.timestamp)));
+        card.appendChild(meta);
+
+        const pre = el("pre", "event-payload", JSON.stringify(e.payload ?? null, null, 2));
+        card.appendChild(pre);
+        panel.appendChild(card);
+      }
+    }
+
+    function renderTrace() {
+      const panel = $("panelTrace");
+      panel.replaceChildren();
+      const byTrace = new Map();
+      for (const e of state.events) {
+        const key = e.trace_id || "(no trace_id)";
+        if (!byTrace.has(key)) byTrace.set(key, []);
+        byTrace.get(key).push(e);
+      }
+      if (!byTrace.size) {
+        panel.appendChild(el("div", "empty", "No events to trace"));
+        return;
+      }
+      for (const [traceId, evs] of byTrace) {
+        const group = el("div", "trace-group");
+        group.appendChild(el("div", "trace-header mono", `${traceId} (${evs.length} events)`));
+        const byOffset = new Map(evs.map((e) => [String(e.offset), e]));
+        for (const e of evs) {
+          let depth = 0;
+          let cur = e.parent_id;
+          let guard = 0;
+          while (cur && guard < 12) {
+            depth++;
+            const p = byOffset.get(String(cur));
+            cur = p ? p.parent_id : "";
+            guard++;
+          }
+          const node = el("div", "trace-node mono");
+          node.style.marginLeft = (depth * 18) + "px";
+          node.appendChild(el("span", "event-type", `#${e.offset} ${e.type || "event"}`));
+          node.appendChild(el("span", "", ` · ${e.producer || "unknown"} · ${formatTime(e.timestamp)}`));
+          if (e.parent_id) node.appendChild(el("span", "badge", `parent:${e.parent_id}`));
+          group.appendChild(node);
+        }
+        panel.appendChild(group);
+      }
+    }
+
+    function addEvent(e) {
+      if (!e || state.seen.has(e.offset)) return;
+      state.seen.add(e.offset);
+      state.events.push(e);
+      if (state.events.length > 500) state.events.shift();
+      renderStream();
+      renderTrace();
+    }
+
+    function buildFilterQuery() {
+      const q = new URLSearchParams();
+      q.set("offset", "0");
+      const t = $("filterType").value.trim();
+      const p = $("filterProducer").value.trim();
+      const tr = $("filterTrace").value.trim();
+      if (t) q.set("type", t);
+      if (p) q.set("producer", p);
+      if (tr) q.set("trace_id", tr);
+      return "?" + q.toString();
+    }
+
+    async function connectStream() {
+      if (state.abort) state.abort.abort();
+      if (!state.topic) return;
+      state.events = [];
+      state.seen = new Set();
+      renderStream();
+      renderTrace();
+
+      const ac = new AbortController();
+      state.abort = ac;
+      setStatus("", "connecting");
+
+      try {
+        const res = await fetch(
+          `/topics/${encodeURIComponent(state.topic)}/subscribe${buildFilterQuery()}`,
+          { headers: authHeaders(), signal: ac.signal }
+        );
+        if (!res.ok || !res.body) {
+          setStatus("err", res.status === 401 ? "unauthorized" : "error " + res.status);
+          return;
+        }
+        setStatus("live", "live · " + state.topic);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const parts = buf.split("\n\n");
+          buf = parts.pop() || "";
+          for (const frame of parts) {
+            for (const line of frame.split("\n")) {
+              if (line.startsWith("data: ")) {
+                try { addEvent(JSON.parse(line.slice(6))); } catch (_) {}
+              }
+            }
+          }
+        }
+        if (!ac.signal.aborted) setStatus("", "closed");
+      } catch (e) {
+        if (!ac.signal.aborted) setStatus("err", "disconnected");
+      }
+    }
+
+    function activateTab(tabId) {
+      const stream = tabId === "tabStream";
+      $("tabStream").setAttribute("aria-selected", String(stream));
+      $("tabTrace").setAttribute("aria-selected", String(!stream));
+      $("panelStream").hidden = !stream;
+      $("panelTrace").hidden = stream;
+    }
+
+    $("tabStream").addEventListener("click", () => activateTab("tabStream"));
+    $("tabTrace").addEventListener("click", () => activateTab("tabTrace"));
+    $("tabStream").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") { activateTab("tabTrace"); $("tabTrace").focus(); }
+    });
+    $("tabTrace").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft") { activateTab("tabStream"); $("tabStream").focus(); }
+    });
+
+    $("tokenInput").addEventListener("change", () => {
+      state.token = $("tokenInput").value.trim();
+      if (state.token) sessionStorage.setItem("agentlog_token", state.token);
+      else sessionStorage.removeItem("agentlog_token");
+      loadTopics().then(connectStream);
+    });
+    $("refreshBtn").addEventListener("click", () => loadTopics());
+    $("applyFilterBtn").addEventListener("click", () => connectStream());
+    $("clearBtn").addEventListener("click", () => {
+      state.events = [];
+      state.seen = new Set();
+      renderStream();
+      renderTrace();
+    });
+
+    $("publishForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const topic = $("pubTopic").value.trim();
+      let payload = {};
+      const raw = $("pubPayload").value.trim() || "{}";
+      try { payload = JSON.parse(raw); } catch (_) { payload = raw; }
+      const body = {
+        type: $("pubType").value.trim(),
+        producer: $("pubProducer").value.trim() || "ui",
+        trace_id: $("pubTrace").value.trim(),
+        parent_id: $("pubParent").value.trim(),
+        idempotency_key: $("pubKey").value.trim(),
+        payload,
+      };
+      const res = await fetch(`/topics/${encodeURIComponent(topic)}/events`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      $("pubMsg").textContent = `${res.status}: ${text}`;
+      if (res.ok) {
+        if (state.topic !== topic) {
+          state.topic = topic;
+          await loadTopics();
+          connectStream();
+        } else {
+          loadTopics();
+        }
+      }
+    });
+
+    loadTopics().then(connectStream);
+  </script>
+</body>
+</html>

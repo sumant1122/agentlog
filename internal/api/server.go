@@ -60,14 +60,16 @@ func (s *Server) Queue() *queue.Manager {
 }
 
 // AuthMiddleware enforces Bearer token auth when token is non-empty.
-// GET /healthz is always exempt so orchestrators can probe liveness.
+// GET /healthz and the embedded Web UI (/ and /ui) are exempt so browsers
+// can load the page and enter a token interactively.
 func AuthMiddleware(token string, next http.Handler) http.Handler {
 	if token == "" {
 		return next
 	}
 	expected := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		switch r.URL.Path {
+		case "/healthz", "/", "/ui", "/ui/":
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -628,6 +630,10 @@ func (s *Server) HandleNack(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ui", http.StatusFound)
+	})
+	mux.HandleFunc("GET /ui", s.HandleUI)
 	mux.HandleFunc("GET /healthz", s.HandleHealthz)
 	mux.HandleFunc("GET /topics", s.HandleListTopics)
 	mux.HandleFunc("GET /topics/{topic}/info", s.HandleTopicInfo)

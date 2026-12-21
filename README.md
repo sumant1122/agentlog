@@ -51,6 +51,42 @@ Server flags:
 - `-sync` — `fsync` topic log after each append (default `true`)
 - `-token` — Optional bearer token for API auth (env: `AGENTLOG_TOKEN`; `/healthz` is always unauthenticated)
 
+### Live Web UI
+
+When the server is running, open `http://localhost:8080/ui` (`/` redirects to `/ui`).
+
+- **Topics & Lag:** Browse all topics with latest offset and consumer group lag badges.
+- **Live Stream:** Real-time SSE streaming with `type`, `producer`, and `trace_id` filtering.
+- **Trace Tree:** Groups events by `trace_id` and indents child events using `parent_id`.
+- **Publish Form:** Send test events directly from the browser.
+- **Auth-ready:** If `-token` is enabled, paste the bearer token in the top bar (stored in `sessionStorage`).
+
+### MCP Server (stdio)
+
+Give any MCP-compatible AI agent (Claude Code, Cursor, Codex, Antigravity, etc.) direct access to `agentlog`:
+
+```bash
+go build -o agentlog-mcp ./cmd/mcp
+```
+
+Example MCP config:
+
+```json
+{
+  "mcpServers": {
+    "agentlog": {
+      "command": "/path/to/agentlog-mcp",
+      "env": {
+        "AGENTLOG_URL": "http://localhost:8080",
+        "AGENTLOG_TOKEN": ""
+      }
+    }
+  }
+}
+```
+
+Exposed tools: `agentlog_topics`, `agentlog_topic_info`, `agentlog_publish`, `agentlog_replay`, `agentlog_trace`, `agentlog_await`, `agentlog_claim`, `agentlog_ack`, and `agentlog_nack`.
+
 ### CLI
 
 Build once:
@@ -157,8 +193,8 @@ go test -race -v ./...
 - [x] Filtering (`type`, `producer`, `trace_id`), `parent_id`, idempotency keys, and `/await`
 - [x] Competing consumer work-queue with leases, retries, and dead-letter queue
 - [x] Optional bearer token auth, `slog` structured logging, and `/healthz`
-- [ ] MCP server (`cmd/mcp`) for zero-code integration with AI coding agents
-- [ ] Embedded live Web UI (`/ui`) with topic explorer, live stream, and trace tree view
+- [x] MCP server (`cmd/mcp`) for zero-code integration with AI coding agents
+- [x] Embedded live Web UI (`/ui`) with topic explorer, live stream, and trace tree view
 - [ ] Log segmentation & retention policies
 
 ## Contributing

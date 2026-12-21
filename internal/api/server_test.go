@@ -388,6 +388,16 @@ func TestAuthMiddlewareAndHealthz(t *testing.T) {
 		t.Fatalf("expected 200 on /healthz, got %d", hz.StatusCode)
 	}
 
+	// /ui is unauthenticated so browsers can enter a bearer token interactively.
+	uiResp, err := http.Get(ts.URL + "/ui")
+	if err != nil {
+		t.Fatalf("GET /ui: %v", err)
+	}
+	uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(uiResp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("expected 200 text/html on /ui, got %d %q", uiResp.StatusCode, uiResp.Header.Get("Content-Type"))
+	}
+
 	// Protected endpoint without token -> 401.
 	unauth, err := http.Get(ts.URL + "/topics")
 	if err != nil {
