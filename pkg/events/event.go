@@ -16,10 +16,32 @@ func ValidateName(name string) error {
 }
 
 type Event struct {
-	Offset    int64       `json:"offset"`
-	Timestamp int64       `json:"timestamp"`
-	Producer  string      `json:"producer"`
-	Type      string      `json:"type"`
-	TraceID   string      `json:"trace_id"`
-	Payload   interface{} `json:"payload"`
+	Offset         int64       `json:"offset"`
+	Timestamp      int64       `json:"timestamp"`
+	Producer       string      `json:"producer"`
+	Type           string      `json:"type"`
+	TraceID        string      `json:"trace_id"`
+	ParentID       string      `json:"parent_id,omitempty"`
+	IdempotencyKey string      `json:"idempotency_key,omitempty"`
+	Payload        interface{} `json:"payload"`
+}
+
+// Filter restricts events by optional exact-match fields.
+type Filter struct {
+	Type     string
+	Producer string
+	TraceID  string
+}
+
+func (f Filter) Matches(e Event) bool {
+	if f.Type != "" && e.Type != f.Type {
+		return false
+	}
+	if f.Producer != "" && e.Producer != f.Producer {
+		return false
+	}
+	if f.TraceID != "" && e.TraceID != f.TraceID {
+		return false
+	}
+	return true
 }

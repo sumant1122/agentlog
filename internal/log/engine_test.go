@@ -146,3 +146,61 @@ func TestInvalidTopicRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestIdempotencyAndTopicListing(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	off1, dup1, err := l.AppendWithStatus("tasks", events.Event{
+		Type:           "create",
+		IdempotencyKey: "req-1",
+		TraceID:        "tr-1",
+		ParentID:       "root",
+	})
+	if err != nil || dup1 || off1 != 1 {
+		t.Fatalf("first append: off=%d dup=%v err=%v", off1, dup1, err)
+	}
+
+	off2, dup2, err := l.AppendWithStatus("tasks", events.Event{
+		Type:           "create",
+		IdempotencyKey: "req-1",
+	})
+	if err != nil || !dup2 || off2 != 1 {
+		t.Fatalf("duplicate append: off=%d dup=%v err=%v", off2, dup2, err)
+	}
+
+	if _, err := l.Append("events", events.Event{Type: "ping"}); err != nil {
+		t.Fatalf("append events: %v", err)
+	}
+
+	// Reopen and confirm idempotency persists across restarts.
+	_ = l.Close()
+	l2, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = l2.Close() })
+
+	off3, dup3, err := l2.AppendWithStatus("tasks", events.Event{
+		Type:           "create",
+		IdempotencyKey: "req-1",
+	})
+	if err != nil || !dup3 || off3 != 1 {
+		t.Fatalf("duplicate after restart: off=%d dup=%v err=%v", off3, dup3, err)
+	}
+
+	topics, err := l2.ListTopics()
+	if err != nil {
+		t.Fatalf("ListTopics: %v", err)
+	}
+	if len(topics) != 2 || topics[0].Name != "events" || topics[1].Name != "tasks" {
+		t.Fatalf("unexpected topics: %+v", topics)
+	}
+	if topics[1].LatestOffset != 1 || topics[1].SizeBytes == 0 {
+		t.Fatalf("unexpected tasks info: %+v", topics[1])
+	}
+}

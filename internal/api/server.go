@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,20 @@ import (
 const (
 	maxBodyBytes          = 10 << 20 // 10 MiB
 	defaultKeepaliveEvery = 15 * time.Second
+	defaultAwaitTimeout   = 30 * time.Second
+	maxAwaitTimeout       = 5 * time.Minute
 )
+
+var errFound = errors.New("event found")
+
+func parseFilter(r *http.Request) events.Filter {
+	q := r.URL.Query()
+	return events.Filter{
+		Type:     q.Get("type"),
+		Producer: q.Get("producer"),
+		TraceID:  q.Get("trace_id"),
+	}
+}
 
 type Server struct {
 	engine            *log.FileEventLog
@@ -67,13 +81,25 @@ func (s *Server) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if event.IdempotencyKey == "" {
+		event.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+
 	if event.Timestamp == 0 {
 		event.Timestamp = time.Now().UnixMilli()
 	}
 
-	offset, err := s.engine.Append(topic, event)
+	offset, deduplicated, err := s.engine.AppendWithStatus(topic, event)
 	if err != nil {
 		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if deduplicated {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"offset": offset,
+			"status": "duplicate",
+		})
 		return
 	}
 
@@ -116,10 +142,12 @@ func (s *Server) HandleReplay(w http.ResponseWriter, r *http.Request) {
 		limit = parsed
 	}
 
+	filter := parseFilter(r)
+
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	flusher, _ := w.(http.Flusher)
 
-	err := s.engine.StreamFrom(topic, offset, limit, func(e events.Event) error {
+	err := s.engine.StreamFromFiltered(topic, offset, limit, filter, func(e events.Event) error {
 		data, err := json.Marshal(e)
 		if err != nil {
 			return err
@@ -204,9 +232,11 @@ func (s *Server) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	filter := parseFilter(r)
+
 	var lastSent int64
 	if replay {
-		err := s.engine.StreamFrom(topic, startOffset, 0, func(e events.Event) error {
+		err := s.engine.StreamFromFiltered(topic, startOffset, 0, filter, func(e events.Event) error {
 			if err := writeSSEEvent(w, flusher, e); err != nil {
 				return err
 			}
@@ -232,7 +262,7 @@ func (s *Server) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 			if replay && startOffset > next {
 				next = startOffset
 			}
-			if err := s.engine.StreamFrom(topic, next, 0, func(e events.Event) error {
+			if err := s.engine.StreamFromFiltered(topic, next, 0, filter, func(e events.Event) error {
 				if e.Offset <= lastSent {
 					return nil
 				}
@@ -245,7 +275,7 @@ func (s *Server) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case e := <-sub.Events:
-			if e.Offset <= lastSent {
+			if e.Offset <= lastSent || !filter.Matches(e) {
 				continue
 			}
 			if err := writeSSEEvent(w, flusher, e); err != nil {
@@ -257,6 +287,141 @@ func (s *Server) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) HandleListTopics(w http.ResponseWriter, r *http.Request) {
+	topics, err := s.engine.ListTopics()
+	if err != nil {
+		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"topics": topics,
+	})
+}
+
+func (s *Server) HandleTopicInfo(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	if err := events.ValidateName(topic); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	info, err := s.engine.GetTopicInfo(topic)
+	if err != nil {
+		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	type groupInfo struct {
+		Offset int64 `json:"offset"`
+		Lag    int64 `json:"lag"`
+	}
+	groups := make(map[string]groupInfo)
+	if s.offsets != nil {
+		committed, err := s.offsets.ListGroups(topic)
+		if err != nil {
+			http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for g, off := range committed {
+			lag := info.LatestOffset - off
+			if lag < 0 {
+				lag = 0
+			}
+			groups[g] = groupInfo{Offset: off, Lag: lag}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"name":          info.Name,
+		"latest_offset": info.LatestOffset,
+		"size_bytes":    info.SizeBytes,
+		"groups":        groups,
+	})
+}
+
+func (s *Server) HandleAwait(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	if err := events.ValidateName(topic); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	var startOffset int64
+	if offsetStr := r.URL.Query().Get("offset"); offsetStr != "" {
+		parsed, err := strconv.ParseInt(offsetStr, 10, 64)
+		if err != nil || parsed < 0 {
+			http.Error(w, "invalid offset: must be a non-negative integer", http.StatusBadRequest)
+			return
+		}
+		startOffset = parsed
+	}
+
+	timeout := defaultAwaitTimeout
+	if timeoutStr := r.URL.Query().Get("timeout"); timeoutStr != "" {
+		parsed, err := time.ParseDuration(timeoutStr)
+		if err != nil || parsed <= 0 {
+			http.Error(w, "invalid timeout: must be a positive duration (e.g. 30s)", http.StatusBadRequest)
+			return
+		}
+		if parsed > maxAwaitTimeout {
+			parsed = maxAwaitTimeout
+		}
+		timeout = parsed
+	}
+
+	filter := parseFilter(r)
+
+	// Subscribe first so no matching event published during the history scan is missed.
+	sub := s.broker.Subscribe(topic)
+	defer s.broker.Unsubscribe(topic, sub)
+
+	var matched events.Event
+	err := s.engine.StreamFromFiltered(topic, startOffset, 1, filter, func(e events.Event) error {
+		matched = e
+		return errFound
+	})
+	if errors.Is(err, errFound) {
+		writeJSON(w, http.StatusOK, matched)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				http.Error(w, "timeout waiting for matching event", http.StatusRequestTimeout)
+				return
+			}
+			return
+		case <-sub.Lagged:
+			err := s.engine.StreamFromFiltered(topic, startOffset, 1, filter, func(e events.Event) error {
+				matched = e
+				return errFound
+			})
+			if errors.Is(err, errFound) {
+				writeJSON(w, http.StatusOK, matched)
+				return
+			}
+			if err != nil {
+				http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		case e := <-sub.Events:
+			if e.Offset >= startOffset && filter.Matches(e) {
+				writeJSON(w, http.StatusOK, e)
+				return
+			}
 		}
 	}
 }
@@ -332,9 +497,12 @@ func (s *Server) HandleCommitOffset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /topics", s.HandleListTopics)
+	mux.HandleFunc("GET /topics/{topic}/info", s.HandleTopicInfo)
 	mux.HandleFunc("POST /topics/{topic}/events", s.HandlePublish)
 	mux.HandleFunc("GET /topics/{topic}/replay", s.HandleReplay)
 	mux.HandleFunc("GET /topics/{topic}/subscribe", s.HandleSubscribe)
+	mux.HandleFunc("GET /topics/{topic}/await", s.HandleAwait)
 	mux.HandleFunc("GET /topics/{topic}/groups/{group}/offset", s.HandleGetOffset)
 	mux.HandleFunc("POST /topics/{topic}/groups/{group}/offset", s.HandleCommitOffset)
 }

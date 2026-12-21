@@ -102,3 +102,40 @@ func (t *Tracker) CommitOffset(topic, consumerGroup string, offset int64) error 
 	}
 	return nil
 }
+
+// ListGroups returns all committed consumer groups and their offsets for a topic.
+func (t *Tracker) ListGroups(topic string) (map[string]int64, error) {
+	if err := events.ValidateName(topic); err != nil {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	result := make(map[string]int64)
+	topicDir := filepath.Join(t.dir, topic)
+	entries, err := os.ReadDir(topicDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return result, nil
+		}
+		return nil, err
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".offset") {
+			continue
+		}
+		group := strings.TrimSuffix(entry.Name(), ".offset")
+		data, err := os.ReadFile(filepath.Join(topicDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		offset, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+		if err != nil {
+			continue
+		}
+		result[group] = offset
+	}
+	return result, nil
+}

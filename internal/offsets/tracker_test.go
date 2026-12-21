@@ -48,3 +48,25 @@ func TestTrackerValidation(t *testing.T) {
 		t.Fatal("expected error for negative offset")
 	}
 }
+
+func TestListGroups(t *testing.T) {
+	tr, err := NewTracker(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTracker: %v", err)
+	}
+
+	if err := tr.CommitOffset("tasks", "g1", 3); err != nil {
+		t.Fatalf("CommitOffset g1: %v", err)
+	}
+	if err := tr.CommitOffset("tasks", "g2", 9); err != nil {
+		t.Fatalf("CommitOffset g2: %v", err)
+	}
+
+	groups, err := tr.ListGroups("tasks")
+	if err != nil {
+		t.Fatalf("ListGroups: %v", err)
+	}
+	if len(groups) != 2 || groups["g1"] != 3 || groups["g2"] != 9 {
+		t.Fatalf("unexpected groups: %+v", groups)
+	}
+}

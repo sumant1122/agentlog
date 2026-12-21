@@ -229,3 +229,144 @@ func TestOffsetEndpoints(t *testing.T) {
 		t.Fatalf("expected committed offset 12, got %d", got.Offset)
 	}
 }
+
+func TestTopicsInfoAndLag(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	for i := 0; i < 5; i++ {
+		publishEvent(t, ts.URL, "tasks", events.Event{Type: "work"})
+	}
+	resp, err := http.Post(ts.URL+"/topics/tasks/groups/workers/offset", "application/json", strings.NewReader(`{"offset":2}`))
+	if err != nil {
+		t.Fatalf("commit offset: %v", err)
+	}
+	resp.Body.Close()
+
+	listResp, err := http.Get(ts.URL + "/topics")
+	if err != nil {
+		t.Fatalf("GET /topics: %v", err)
+	}
+	var listOut struct {
+		Topics []engine.TopicInfo `json:"topics"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listOut)
+	listResp.Body.Close()
+	if len(listOut.Topics) != 1 || listOut.Topics[0].Name != "tasks" || listOut.Topics[0].LatestOffset != 5 {
+		t.Fatalf("unexpected /topics: %+v", listOut)
+	}
+
+	infoResp, err := http.Get(ts.URL + "/topics/tasks/info")
+	if err != nil {
+		t.Fatalf("GET info: %v", err)
+	}
+	var infoOut struct {
+		Name         string `json:"name"`
+		LatestOffset int64  `json:"latest_offset"`
+		Groups       map[string]struct {
+			Offset int64 `json:"offset"`
+			Lag    int64 `json:"lag"`
+		} `json:"groups"`
+	}
+	_ = json.NewDecoder(infoResp.Body).Decode(&infoOut)
+	infoResp.Body.Close()
+	if infoOut.LatestOffset != 5 || infoOut.Groups["workers"].Lag != 3 {
+		t.Fatalf("unexpected info: %+v", infoOut)
+	}
+}
+
+func TestIdempotencyHeaderAndFilteredReplay(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	send := func(key, evType, producer, traceID string) (int, int64, string) {
+		body, _ := json.Marshal(events.Event{Type: evType, Producer: producer, TraceID: traceID})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/topics/tasks/events", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Offset int64  `json:"offset"`
+			Status string `json:"status"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out.Offset, out.Status
+	}
+
+	c1, o1, s1 := send("k1", "task_created", "planner", "tr-a")
+	if c1 != http.StatusCreated || o1 != 1 || s1 != "published" {
+		t.Fatalf("first: %d %d %s", c1, o1, s1)
+	}
+	c2, o2, s2 := send("k1", "task_created", "planner", "tr-a")
+	if c2 != http.StatusOK || o2 != 1 || s2 != "duplicate" {
+		t.Fatalf("dup: %d %d %s", c2, o2, s2)
+	}
+	send("", "task_completed", "executor", "tr-a")
+	send("", "task_created", "planner", "tr-b")
+
+	resp, err := http.Get(ts.URL + "/topics/tasks/replay?trace_id=tr-a&type=task_completed")
+	if err != nil {
+		t.Fatalf("replay filtered: %v", err)
+	}
+	defer resp.Body.Close()
+	var got []events.Event
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		var e events.Event
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got = append(got, e)
+	}
+	if len(got) != 1 || got[0].Offset != 2 || got[0].Type != "task_completed" {
+		t.Fatalf("unexpected filtered replay: %+v", got)
+	}
+}
+
+func TestAwaitLiveAndTimeout(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	// Timeout case.
+	timeoutResp, err := http.Get(ts.URL + "/topics/tasks/await?trace_id=none&timeout=100ms")
+	if err != nil {
+		t.Fatalf("await timeout: %v", err)
+	}
+	timeoutResp.Body.Close()
+	if timeoutResp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("expected 408, got %d", timeoutResp.StatusCode)
+	}
+
+	// Live match case.
+	done := make(chan events.Event, 1)
+	go func() {
+		resp, err := http.Get(ts.URL + "/topics/tasks/await?trace_id=tr-live&type=done&timeout=2s")
+		if err != nil {
+			t.Errorf("await live: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		var e events.Event
+		if err := json.NewDecoder(resp.Body).Decode(&e); err != nil {
+			t.Errorf("decode await: %v", err)
+			return
+		}
+		done <- e
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	publishEvent(t, ts.URL, "tasks", events.Event{Type: "progress", TraceID: "tr-live"})
+	publishEvent(t, ts.URL, "tasks", events.Event{Type: "done", TraceID: "tr-live", Payload: "ok"})
+
+	select {
+	case ev := <-done:
+		if ev.Type != "done" || ev.TraceID != "tr-live" {
+			t.Fatalf("unexpected awaited event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for live await goroutine")
+	}
+}
