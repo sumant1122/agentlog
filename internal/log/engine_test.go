@@ -1,0 +1,148 @@
+package log
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/agentlog/agentlog/pkg/events"
+)
+
+func TestAppendAndReadFrom(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	for i := 1; i <= 5; i++ {
+		off, err := l.Append("tasks", events.Event{
+			Producer: "planner",
+			Type:     "task_created",
+			Payload:  map[string]int{"i": i},
+		})
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		if off != int64(i) {
+			t.Fatalf("expected offset %d, got %d", i, off)
+		}
+	}
+
+	got, err := l.ReadFrom("tasks", 3)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if len(got) != 3 || got[0].Offset != 3 || got[2].Offset != 5 {
+		t.Fatalf("unexpected events: %+v", got)
+	}
+
+	// Reopen and verify offset persistence.
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	l2, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("reopen NewFileEventLog: %v", err)
+	}
+	t.Cleanup(func() { _ = l2.Close() })
+
+	off, err := l2.Append("tasks", events.Event{Type: "after_restart"})
+	if err != nil {
+		t.Fatalf("Append after restart: %v", err)
+	}
+	if off != 6 {
+		t.Fatalf("expected offset 6 after restart, got %d", off)
+	}
+}
+
+func TestLargePayloadOver64KB(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	large := strings.Repeat("x", 128*1024)
+	off, err := l.Append("big", events.Event{
+		Type:    "tool_output",
+		Payload: large,
+	})
+	if err != nil {
+		t.Fatalf("Append large: %v", err)
+	}
+	if off != 1 {
+		t.Fatalf("expected offset 1, got %d", off)
+	}
+
+	got, err := l.ReadFrom("big", 0)
+	if err != nil {
+		t.Fatalf("ReadFrom large: %v", err)
+	}
+	if len(got) != 1 || got[0].Payload != large {
+		t.Fatalf("large payload mismatch: len(got)=%d", len(got))
+	}
+
+	// Reopen to confirm currentOffset also handles >64KB lines.
+	l2, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = l2.Close() })
+
+	off2, err := l2.Append("big", events.Event{Type: "next"})
+	if err != nil {
+		t.Fatalf("Append next: %v", err)
+	}
+	if off2 != 2 {
+		t.Fatalf("expected offset 2, got %d", off2)
+	}
+}
+
+func TestStreamFromLimitAndNoTrailingNewline(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.jsonl")
+	raw := `{"offset":1,"type":"a"}` + "\n" + `{"offset":2,"type":"b"}` + "\n" + `{"offset":3,"type":"c"}`
+	if err := os.WriteFile(path, []byte(raw), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	var got []int64
+	if err := l.StreamFrom("tasks", 1, 2, func(e events.Event) error {
+		got = append(got, e.Offset)
+		return nil
+	}); err != nil {
+		t.Fatalf("StreamFrom: %v", err)
+	}
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("unexpected offsets: %v", got)
+	}
+}
+
+func TestInvalidTopicRejected(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	badNames := []string{"", ".", "..", "../escape", "a/b", "bad topic"}
+	for _, name := range badNames {
+		if _, err := l.Append(name, events.Event{Type: "x"}); err == nil {
+			t.Errorf("expected error for Append(%q)", name)
+		}
+		if _, err := l.ReadFrom(name, 0); err == nil {
+			t.Errorf("expected error for ReadFrom(%q)", name)
+		}
+	}
+}
