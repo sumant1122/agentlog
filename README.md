@@ -2,161 +2,169 @@
 
 [![CI](https://github.com/sumant1122/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/sumant1122/agentlog/actions/workflows/ci.yml)
 
-A simple, lightweight Kafka-like messaging system designed for AI agents, using JSONL append-only logs as the storage format.
+**The zero-dependency message bus and flight recorder for multi-agent AI workflows.**
 
-## Philosophy
+Kafka's replayability, SQS's leases & dead-letter queues, and `tail -f`'s debuggability—in a single Go binary backed by plain `.jsonl` files.
 
-Kafka × `tail -f` × AI agents.
-It is lightweight, append-only, and easily inspectable with Unix tools.
+## Why AgentLog?
+
+Modern AI providers make it easy to run subagents *inside a single session*. The moment you coordinate **across vendors, processes, or languages**—or want durable work queues and readable history on your own disk—you still need a neutral hub.
+
+- **Single binary, zero dependencies:** Pure Go stdlib. No Kafka, Redis, or RabbitMQ to run.
+- **Plain `.jsonl` storage:** Inspect, grep, or pipe any topic with `cat`, `tail -f`, or `jq`.
+- **Two consumption modes on one topic:**
+  - **Broadcast / Stream (SSE):** Replay-then-tail with `?offset=N` or `Last-Event-ID`, heartbeats, and automatic lag catch-up.
+  - **Work Queue:** Competing consumers with time-limited leases, `ack`/`nack`, retries, and automatic `<topic>.dlq` dead-lettering.
+- **Agent-native primitives:** `trace_id`, `parent_id`, `Idempotency-Key` deduplication, exact-match filtering (`type`, `producer`, `trace_id`), and blocking `/await` correlation.
+- **Production hygiene:** Sparse byte-offset indexing (every 64 events) for fast seeks, atomic `(topic, group)` offset commits, `fsync`-safe writes, >64KB payload support, path traversal protection, optional bearer token auth, JSON `slog` logs, `/healthz`, and graceful shutdown.
 
 ## Architecture
 
-- **Topics**: Each topic is stored as a `.jsonl` file.
-- **Offsets**: Tracked by consumer groups using `.offset` files.
-- **Broker**: Broadcasts incoming events via SSE (Server-Sent Events) for real-time streaming.
-- **Replay**: Fetch historical payloads.
-
-## Demo
-https://github.com/user-attachments/assets/01afcb6d-2748-400c-9c74-138a40255d70
-
-## Usage
-
-### Server
-
-Run the server:
-
-```bash
-go run cmd/server/main.go
+```text
+  Planner Agent ──POST /events──► [ tasks.jsonl ] ──SSE──► Observer / CLI tail
+                                        │
+                      ┌─────────────────┴─────────────────┐
+                      ▼                                   ▼
+            Replay / Trace / Await             Competing Workers (Queue)
+         (GET /replay, /await, trace)       (POST /claim → /ack or /nack)
+                                                          │ (after max retries)
+                                                          ▼
+                                                  [ tasks.dlq.jsonl ]
 ```
 
-The server binds to port 8080 and uses `data/topics/` to store event logs.
+- **Logs:** `data/topics/<topic>.jsonl` (append-only, human-readable, sparse in-memory `offset → byte_pos` index)
+- **Offsets:** `data/offsets/<topic>/<group>.offset` (written atomically via temp file + `fsync` + `rename`)
+- **Broker:** Lag-aware in-memory pub/sub fanning out to SSE subscribers and `/await` waiters
+- **Queue:** Per-`(topic, group)` leases with expiry reclaim, retry counts, and `<topic>.dlq`
+
+## Quick Start
+
+### Start the Server
+
+```bash
+go run ./cmd/server -port 8080 -data ./data
+```
+
+Server flags:
+- `-port` — HTTP port (default `8080`)
+- `-data` — Data directory for topics and offsets (default `data`)
+- `-sync` — `fsync` topic log after each append (default `true`)
+- `-token` — Optional bearer token for API auth (env: `AGENTLOG_TOKEN`; `/healthz` is always unauthenticated)
 
 ### CLI
 
-There is a simple CLI provided to interact with the system.
+Build once:
 
 ```bash
-# Build the CLI tool
-go build -o agentlog cmd/cli/main.go
-
-# Tail a topic (Subscribes to live SSE events)
-./agentlog tail tasks
-
-# Publish an event to the "tasks" topic
-./agentlog publish tasks task_created '{"task": "research transformers"}'
-
-# Replay events from offset 0
-./agentlog replay tasks --offset 0
+go build -o agentlog ./cmd/cli
 ```
 
-### Direct HTTP / Curl access
-
-**1. Create a Topic / Publish an Event**
+Override the server or auth token via flags or environment variables (`AGENTLOG_URL`, `AGENTLOG_TOKEN`):
 
 ```bash
-curl -X POST \
-  http://localhost:8080/topics/tasks/events \
+# List topics and inspect lag
+./agentlog topics
+./agentlog info tasks
+
+# Publish an event (with trace metadata and idempotency key)
+./agentlog publish --producer planner --trace-id tr-1 --idempotency-key req-1 \
+  tasks task_created '{"task": "research transformers"}'
+
+# Replay history (with optional offset, limit, and filters)
+./agentlog replay --offset 0 --limit 20 --type task_created tasks
+
+# Inspect a full trace
+./agentlog trace tasks tr-1
+
+# Stream live (optional --offset replays first, then tails seamlessly)
+./agentlog tail --offset 0 --trace-id tr-1 tasks
+
+# Block until a matching event arrives
+./agentlog await --trace-id tr-1 --type task_completed --timeout 30s tasks
+
+# Consumer group offsets
+./agentlog offset commit tasks workers 5
+./agentlog offset get tasks workers
+```
+
+## HTTP API Reference
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/healthz` | Liveness probe (always unauthenticated) |
+| `GET` | `/topics` | List all topics with `latest_offset` and `size_bytes` |
+| `GET` | `/topics/{topic}/info` | Topic metadata plus committed `offset` and `lag` per group |
+| `POST` | `/topics/{topic}/events` | Publish event (`Idempotency-Key` header or `idempotency_key` field) |
+| `GET` | `/topics/{topic}/replay` | Stream NDJSON (`?offset=`, `?limit=`, `?type=`, `?producer=`, `?trace_id=`) |
+| `GET` | `/topics/{topic}/subscribe` | SSE stream (`?offset=`, `Last-Event-ID`, filters, keepalives, lag catch-up) |
+| `GET` | `/topics/{topic}/await` | Block until a matching event exists/arrives (`?offset=`, `?timeout=`, filters) |
+| `GET` | `/topics/{topic}/groups/{group}/offset` | Get committed offset |
+| `POST` | `/topics/{topic}/groups/{group}/offset` | Commit offset (`{"offset": N}`) |
+| `POST` | `/topics/{topic}/groups/{group}/claim` | Claim next task (`{"lease":"30s","max_retries":3}`; `204` if empty) |
+| `POST` | `/topics/{topic}/groups/{group}/ack` | Ack in-flight task (`{"offset": N}`) |
+| `POST` | `/topics/{topic}/groups/{group}/nack` | Nack for retry or dead-letter to `<topic>.dlq` (`{"offset": N, "reason": "..."}`) |
+
+### Examples with `curl`
+
+**Publish:**
+```bash
+curl -X POST http://localhost:8080/topics/tasks/events \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: task-001" \
   -d '{
     "producer": "planner",
     "type": "task_created",
-    "payload": {"task": "research kafka"}
+    "trace_id": "tr-1",
+    "payload": {"task": "summarize docs"}
   }'
 ```
 
-**2. Subscribe to a Topic (SSE)**
-
+**Claim → Ack:**
 ```bash
-curl -N http://localhost:8080/topics/tasks/subscribe
+curl -X POST http://localhost:8080/topics/tasks/groups/workers/claim \
+  -H "Content-Type: application/json" \
+  -d '{"lease": "30s", "max_retries": 3}'
+
+curl -X POST http://localhost:8080/topics/tasks/groups/workers/ack \
+  -H "Content-Type: application/json" \
+  -d '{"offset": 1}'
 ```
 
-**3. Replay Events**
-
+**Replay-then-tail (SSE):**
 ```bash
-curl http://localhost:8080/topics/tasks/replay?offset=0
+curl -N -H "Last-Event-ID: 0" "http://localhost:8080/topics/tasks/subscribe?trace_id=tr-1"
 ```
 
-### File Inspection
-
-You can view the raw logs using Unix tools:
-
+**Direct Unix inspection:**
 ```bash
 cat data/topics/tasks.jsonl
-tail -f data/topics/tasks.jsonl
+tail -f data/topics/tasks.jsonl | jq .
 ```
 
-## AI Agent Demo (OpenRouter)
+## Development
 
-This project contains an end-to-end demonstration showcasing how two AI agents can collaborate using `agentlog`. A **Planner Agent** breaks down tasks and publishes them, and an **Executor Agent** consumes them real-time and acts on them.
-
-Both agents leverage OpenRouter API for LLM inference.
-
-### Running the Demo
-
-1. **Start the AgentLog Server**
-   ```bash
-   go run ./cmd/server/main.go
-   ```
-
-2. **Start the Executor Agent (Terminal 2)**
-   It will wait and listen continuously on the `tasks` SSE stream.
-   ```bash
-   # Windows (PowerShell)
-   $env:OPENROUTER_API_KEY="your-api-key"
-   go run ./examples/demo/executor/main.go
-
-   # Linux/Mac
-   OPENROUTER_API_KEY="your-api-key" go run ./examples/demo/executor/main.go
-   ```
-
-3. **Start the Planner Agent (Terminal 3)**
-   Provide it a high-level goal. It will generate subtasks and publish them.
-   ```bash
-   # Windows (PowerShell)
-   $env:OPENROUTER_API_KEY="your-api-key"
-   go run ./examples/demo/planner/main.go "Research how to deploy Kafka"
-
-   # Linux/Mac
-   OPENROUTER_API_KEY="your-api-key" go run ./examples/demo/planner/main.go "Research how to deploy Kafka"
-   ```
-
-## Future Architecture: Distributed Agent Event Mesh
-
-Currently, `agentlog` is designed to be easily testable on a single machine. The robust long-term vision is to establish it as the **central event broker** and **network-reachable message bus** for an entire ecosystem of decoupled, asynchronous micro-agents.
-
-By exposing the HTTP/SSE endpoints across a real network, `agentlog` facilitates an **event-driven architecture** where autonomous agents can be deployed across distributed infrastructure.
-
-### The Decoupled Topology
-
-![Agentlog Distributed Architecture](assets/architecture_diagram.png)
-
-In this distributed paradigm:
-
-- **Location Transparency:** Producers and Consumers only need the IP address of the `agentlog` broker. They are agnostic to each other's physical network locations or lifecycles.
-- **Topic-Based Pub/Sub Routing:** Agents subscribe only to the semantic event streams they care about, minimizing unnecessary network chatter.
-- **Resilience via Deterministic Log Replay:** If an Executor node crashes, it can simply reboot and issue a `GET /topics/tasks/replay?offset=X` to seamlessly rehydrate its state and resume processing with exactly-once guarantees.
+```bash
+go vet ./...
+go build ./...
+go test -race -v ./...
+```
 
 ## Roadmap
 
-- [ ] CLI tooling
-- [ ] Topic retention policies
-- [ ] Event schemas
-- [ ] Topic compaction
-- [ ] Multi-node replication
-- [ ] Agent workflow visualization
+- [x] Hardened append-only log engine (>64KB lines, `fsync`, sparse byte-offset index)
+- [x] Atomic per-`(topic, group)` offset tracking and lag API
+- [x] Replay-then-tail SSE with `Last-Event-ID`, keepalives, and lag catch-up
+- [x] Filtering (`type`, `producer`, `trace_id`), `parent_id`, idempotency keys, and `/await`
+- [x] Competing consumer work-queue with leases, retries, and dead-letter queue
+- [x] Optional bearer token auth, `slog` structured logging, and `/healthz`
+- [ ] MCP server (`cmd/mcp`) for zero-code integration with AI coding agents
+- [ ] Embedded live Web UI (`/ui`) with topic explorer, live stream, and trace tree view
+- [ ] Log segmentation & retention policies
 
 ## Contributing
 
-Contributions are welcome!
-Feel free to open issues or submit pull requests.
+Contributions are welcome! Feel free to open issues or submit pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
 MIT
-
-## Inspiration
-
-Inspired by:
-- Apache Kafka
-- Event sourcing architectures
-- Unix philosophy: simple tools, composable systems
