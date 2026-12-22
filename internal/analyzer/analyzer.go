@@ -51,8 +51,29 @@ type AgentStats struct {
 	HealthScore      int     `json:"health_score"`
 }
 
+type CategoryStats struct {
+	Category         string  `json:"category"`
+	Sessions         int     `json:"sessions"`
+	Events           int     `json:"events"`
+	Errors           int     `json:"errors"`
+	TotalTokens      int64   `json:"total_tokens"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+	AvgHealthScore   int     `json:"avg_health_score"`
+}
+
+type ModelStats struct {
+	Model            string  `json:"model"`
+	Sessions         int     `json:"sessions"`
+	Events           int     `json:"events"`
+	Errors           int     `json:"errors"`
+	ErrorRate        float64 `json:"error_rate"`
+	TotalTokens      int64   `json:"total_tokens"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+}
+
 type TraceSummary struct {
 	TraceID          string    `json:"trace_id"`
+	Category         string    `json:"category"`
 	Events           int       `json:"events"`
 	Errors           int       `json:"errors"`
 	HealthScore      int       `json:"health_score"`
@@ -88,8 +109,10 @@ type Report struct {
 	EstimatedCostUSD    float64        `json:"estimated_cost_usd"`
 	MaxGapMS            int64          `json:"max_gap_ms"`
 	AvgGapMS            int64          `json:"avg_gap_ms"`
-	ActionMix           ActionMix      `json:"action_mix"`
-	AgentScoreboard     []AgentStats   `json:"agent_scoreboard"`
+	ActionMix           ActionMix       `json:"action_mix"`
+	TaskCategories      []CategoryStats `json:"task_categories"`
+	ModelBreakdown      []ModelStats    `json:"model_breakdown"`
+	AgentScoreboard     []AgentStats    `json:"agent_scoreboard"`
 	Warnings            []Warning      `json:"warnings"`
 	Hotspots            []Hotspot      `json:"hotspots"`
 	Traces              []TraceSummary `json:"traces"`
@@ -274,6 +297,63 @@ func computeHealthScore(evCount, errCount, warnCount int, churnRate float64) int
 	return int(math.Round(score))
 }
 
+func classifyTask(evs []events.Event) string {
+	scores := map[string]int{
+		"debugging": 0,
+		"testing":   0,
+		"coding":    0,
+		"research":  0,
+		"devops":    0,
+	}
+	for _, e := range evs {
+		var buf strings.Builder
+		buf.WriteString(strings.ToLower(e.Type))
+		buf.WriteByte(' ')
+		if m, ok := e.Payload.(map[string]interface{}); ok {
+			for _, k := range []string{"tool", "command", "cmd", "file", "path", "preview", "summary", "goal", "error"} {
+				if s, ok := m[k].(string); ok {
+					buf.WriteString(strings.ToLower(s))
+					buf.WriteByte(' ')
+				}
+			}
+		}
+		txt := buf.String()
+		if isErrorEvent(e) || strings.Contains(txt, "debug") || strings.Contains(txt, "fix") ||
+			strings.Contains(txt, "panic") || strings.Contains(txt, "traceback") || strings.Contains(txt, "bug") {
+			scores["debugging"] += 2
+		}
+		if strings.Contains(txt, "go test") || strings.Contains(txt, "pytest") || strings.Contains(txt, "npm test") ||
+			strings.Contains(txt, "vitest") || strings.Contains(txt, "jest") || strings.Contains(txt, "cargo test") ||
+			strings.Contains(txt, "_test.") || strings.Contains(txt, ".spec.") {
+			scores["testing"] += 3
+		}
+		if strings.Contains(txt, "git ") || strings.Contains(txt, "docker") || strings.Contains(txt, "gh ") ||
+			strings.Contains(txt, "deploy") || strings.Contains(txt, "release") || strings.Contains(txt, "build") ||
+			strings.Contains(txt, "ci.yml") || strings.Contains(txt, "release.yml") || strings.Contains(txt, "curl ") {
+			scores["devops"] += 2
+		}
+		if strings.Contains(txt, "edit") || strings.Contains(txt, "write") || strings.Contains(txt, "patch") ||
+			strings.Contains(txt, "refactor") || strings.Contains(txt, "implement") {
+			scores["coding"] += 2
+		}
+		if strings.Contains(txt, "read") || strings.Contains(txt, "search") || strings.Contains(txt, "grep") ||
+			strings.Contains(txt, "find") || strings.Contains(txt, "glob") || strings.Contains(txt, "research") ||
+			strings.Contains(txt, "readme") {
+			scores["research"] += 1
+		}
+	}
+
+	best := "general"
+	bestScore := 0
+	for _, cat := range []string{"debugging", "testing", "devops", "coding", "research"} {
+		if scores[cat] > bestScore {
+			bestScore = scores[cat]
+			best = cat
+		}
+	}
+	return best
+}
+
 // Analyze produces a flight-recorder health, cost, pacing, and scoreboard report across events.
 func Analyze(topic string, evs []events.Event) Report {
 	report := Report{
@@ -281,11 +361,25 @@ func Analyze(topic string, evs []events.Event) Report {
 		TotalEvents:         len(evs),
 		AvgHealthScore:      100,
 		FirstTrySuccessRate: 100,
+		TaskCategories:      []CategoryStats{},
+		ModelBreakdown:      []ModelStats{},
 		AgentScoreboard:     []AgentStats{},
 		Warnings:            []Warning{},
 		Hotspots:            []Hotspot{},
 		Traces:              []TraceSummary{},
 	}
+
+	type catAccum struct {
+		stats     CategoryStats
+		healthSum int
+	}
+	catMap := make(map[string]*catAccum)
+
+	type modelAccum struct {
+		stats    ModelStats
+		sessions map[string]struct{}
+	}
+	modelMap := make(map[string]*modelAccum)
 
 	byTrace := make(map[string][]events.Event)
 	traceOrder := make([]string, 0)
@@ -420,6 +514,23 @@ func Analyze(topic string, evs []events.Event) Report {
 				acc.stats.EstimatedCostUSD += stepCost
 			}
 
+			modelKey := model
+			if modelKey == "" {
+				modelKey = "unspecified"
+			}
+			mAcc, ok := modelMap[modelKey]
+			if !ok {
+				mAcc = &modelAccum{
+					stats:    ModelStats{Model: modelKey},
+					sessions: make(map[string]struct{}),
+				}
+				modelMap[modelKey] = mAcc
+			}
+			mAcc.stats.Events++
+			mAcc.stats.TotalTokens += stepTokens
+			mAcc.stats.EstimatedCostUSD += stepCost
+			mAcc.sessions[tid] = struct{}{}
+
 			isErr := isErrorEvent(e)
 			if isErr {
 				summary.Errors++
@@ -429,6 +540,7 @@ func Analyze(topic string, evs []events.Event) Report {
 				if acc, ok := agentMap[agentName]; ok {
 					acc.stats.Errors++
 				}
+				mAcc.stats.Errors++
 				streak++
 				if streak > maxStreak {
 					maxStreak = streak
@@ -513,9 +625,22 @@ func Analyze(topic string, evs []events.Event) Report {
 		}
 		sort.Strings(summary.Producers)
 
+		summary.Category = classifyTask(list)
 		summary.EstimatedCostUSD = roundUSD(summary.EstimatedCostUSD)
 		summary.HealthScore = computeHealthScore(summary.Events, summary.Errors, len(summary.Warnings), summary.RetryChurnRate)
 		healthSum += summary.HealthScore
+
+		cAcc, ok := catMap[summary.Category]
+		if !ok {
+			cAcc = &catAccum{stats: CategoryStats{Category: summary.Category}}
+			catMap[summary.Category] = cAcc
+		}
+		cAcc.stats.Sessions++
+		cAcc.stats.Events += summary.Events
+		cAcc.stats.Errors += summary.Errors
+		cAcc.stats.TotalTokens += summary.TotalTokens
+		cAcc.stats.EstimatedCostUSD += summary.EstimatedCostUSD
+		cAcc.healthSum += summary.HealthScore
 
 		report.Traces = append(report.Traces, summary)
 	}
@@ -543,6 +668,35 @@ func Analyze(topic string, evs []events.Event) Report {
 	}
 	sort.Slice(report.AgentScoreboard, func(i, j int) bool {
 		return report.AgentScoreboard[i].Events > report.AgentScoreboard[j].Events
+	})
+
+	for _, cAcc := range catMap {
+		cAcc.stats.EstimatedCostUSD = roundUSD(cAcc.stats.EstimatedCostUSD)
+		if cAcc.stats.Sessions > 0 {
+			cAcc.stats.AvgHealthScore = int(math.Round(float64(cAcc.healthSum) / float64(cAcc.stats.Sessions)))
+		}
+		report.TaskCategories = append(report.TaskCategories, cAcc.stats)
+	}
+	sort.Slice(report.TaskCategories, func(i, j int) bool {
+		return report.TaskCategories[i].Events > report.TaskCategories[j].Events
+	})
+
+	for _, mAcc := range modelMap {
+		mAcc.stats.Sessions = len(mAcc.sessions)
+		if mAcc.stats.Events > 0 {
+			mAcc.stats.ErrorRate = roundPct(float64(mAcc.stats.Errors) / float64(mAcc.stats.Events) * 100)
+		}
+		mAcc.stats.EstimatedCostUSD = roundUSD(mAcc.stats.EstimatedCostUSD)
+		report.ModelBreakdown = append(report.ModelBreakdown, mAcc.stats)
+	}
+	sort.Slice(report.ModelBreakdown, func(i, j int) bool {
+		if report.ModelBreakdown[i].Model == "unspecified" && report.ModelBreakdown[j].Model != "unspecified" {
+			return false
+		}
+		if report.ModelBreakdown[j].Model == "unspecified" && report.ModelBreakdown[i].Model != "unspecified" {
+			return true
+		}
+		return report.ModelBreakdown[i].Events > report.ModelBreakdown[j].Events
 	})
 
 	for k, c := range hotspotCounts {

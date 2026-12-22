@@ -1288,6 +1288,56 @@
           panel.appendChild(sbCard);
         }
 
+        // Task Categories + By Model side-by-side
+        const hasCats = Array.isArray(rep.task_categories) && rep.task_categories.length > 0;
+        const hasModels = Array.isArray(rep.model_breakdown) && rep.model_breakdown.length > 0;
+        if (hasCats || hasModels) {
+          const catModelSplit = el("div", "insights-split");
+
+          if (hasCats) {
+            const catCard = el("div", "card");
+            const ch = el("div", "card-header");
+            ch.appendChild(el("h3", "card-title", "By Task Category"));
+            catCard.appendChild(ch);
+            for (const c of rep.task_categories) {
+              const row = el("div", "tool-row");
+              const left = el("div", "session-left");
+              left.appendChild(el("span", "badge mono", c.category));
+              left.appendChild(el("span", "", `${c.sessions} sessions · ${c.events} steps`));
+              row.appendChild(left);
+              const right = el("div", "session-left");
+              if (c.total_tokens > 0) right.appendChild(el("span", "badge mono", formatTokens(c.total_tokens) + " tok"));
+              right.appendChild(el("span", "badge mono " + healthClass(c.avg_health_score), `${c.avg_health_score}/100`));
+              row.appendChild(right);
+              catCard.appendChild(row);
+            }
+            catModelSplit.appendChild(catCard);
+          }
+
+          if (hasModels) {
+            const modCard = el("div", "card");
+            const mh = el("div", "card-header");
+            mh.appendChild(el("h3", "card-title", "By Model"));
+            modCard.appendChild(mh);
+            for (const m of rep.model_breakdown) {
+              const row = el("div", "tool-row");
+              const left = el("div", "session-left");
+              left.appendChild(el("span", "badge mono", m.model));
+              left.appendChild(el("span", "", `${m.events} steps · ${m.error_rate}% err`));
+              row.appendChild(left);
+              const right = el("div", "session-left");
+              if (m.total_tokens > 0) {
+                right.appendChild(el("span", "badge mono", `${formatTokens(m.total_tokens)} tok · ${formatUSD(m.estimated_cost_usd)}`));
+              }
+              row.appendChild(right);
+              modCard.appendChild(row);
+            }
+            catModelSplit.appendChild(modCard);
+          }
+
+          panel.appendChild(catModelSplit);
+        }
+
         // Action Mix Bar
         const mix = rep.action_mix || {};
         const mixDefs = [
@@ -1382,6 +1432,7 @@
             btn.type = "button";
             const left = el("div", "session-left");
             left.appendChild(el("span", "mono", t.trace_id));
+            if (t.category) left.appendChild(el("span", "badge mono", t.category));
             for (const p of (t.producers || [])) left.appendChild(agentBadge(p));
             left.appendChild(el("span", "", `${t.events} steps · ${formatDuration(t.duration_ms)}` + (t.total_tokens ? ` · ${formatTokens(t.total_tokens)} tok` : "") + (t.max_gap_ms ? ` · pause ${formatDuration(t.max_gap_ms)}` : "")));
             btn.appendChild(left);

@@ -36,6 +36,12 @@ func TestAnalyzeLoopFailureStreakTokensAndScoreboard(t *testing.T) {
 	if rep.ActionMix.Run != 3 {
 		t.Fatalf("expected 3 run actions, got %+v", rep.ActionMix)
 	}
+	if len(rep.TaskCategories) == 0 || rep.Traces[0].Category == "" {
+		t.Fatalf("expected task categories, got %+v", rep.TaskCategories)
+	}
+	if len(rep.ModelBreakdown) != 2 || rep.ModelBreakdown[0].Model != "claude-sonnet" {
+		t.Fatalf("unexpected model breakdown: %+v", rep.ModelBreakdown)
+	}
 }
 
 func TestFileThrashingWarning(t *testing.T) {
