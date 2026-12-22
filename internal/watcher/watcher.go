@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -332,8 +333,30 @@ func shortHash(s string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{16,}`),
+	regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{16,}\b`),
+	regexp.MustCompile(`\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`),
+	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
+	regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{20,}\b`),
+	regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z\-]{16,}\b`),
+	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+}
+
+// RedactSecrets masks common API keys and bearer tokens before persisting log previews.
+func RedactSecrets(s string) string {
+	for i, re := range secretPatterns {
+		if i == 0 {
+			s = re.ReplaceAllString(s, "${1}[REDACTED]")
+		} else {
+			s = re.ReplaceAllString(s, "[REDACTED]")
+		}
+	}
+	return s
+}
+
 func truncate(s string) string {
-	s = strings.TrimSpace(s)
+	s = RedactSecrets(strings.TrimSpace(s))
 	if len(s) <= maxPreviewChars {
 		return s
 	}

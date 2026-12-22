@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,5 +113,18 @@ func TestParseCustomSourceAndGenericNormalize(t *testing.T) {
 	p, ok := ev.Payload.(map[string]interface{})
 	if !ok || p["model"] != "ollama/llama3" || p["command"] != "pytest" || p["input_tokens"] != float64(100) {
 		t.Fatalf("unexpected generic payload: %+v", p)
+	}
+}
+
+func TestRedactSecrets(t *testing.T) {
+	in := "curl -H 'Authorization: Bearer secret_token_1234567890' --key sk-proj1234567890abcdef --gh ghp_abcdefghijklmnopqrstuvwxyz"
+	out := RedactSecrets(in)
+	if out == in {
+		t.Fatalf("expected secrets to be redacted: %s", out)
+	}
+	for _, leaked := range []string{"secret_token_1234567890", "sk-proj1234567890abcdef", "ghp_abcdefghijklmnopqrstuvwxyz"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("secret leaked in output: %s", leaked)
+		}
 	}
 }

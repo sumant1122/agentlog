@@ -988,6 +988,8 @@
       playing: false,
       speed: 1,
       playTimer: null,
+      insightsTimer: null,
+      liveInitialDone: false,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -1151,6 +1153,21 @@
         const res = await fetch(`/topics/${encodeURIComponent(topic)}/analyze${q}`, { headers: authHeaders() });
         if (!res.ok) return;
         const rep = await res.json();
+
+        // Dynamically append any custom tool names found in the scoreboard.
+        if (!state.agentFilter && Array.isArray(rep.agent_scoreboard)) {
+          const sel = $("agentSelect");
+          const existing = new Set(Array.from(sel.options).map((o) => o.value));
+          for (const a of rep.agent_scoreboard) {
+            if (a.agent && !existing.has(a.agent)) {
+              const opt = document.createElement("option");
+              opt.value = a.agent;
+              opt.textContent = a.agent;
+              sel.appendChild(opt);
+              existing.add(a.agent);
+            }
+          }
+        }
 
         // Plain-English Hero Summary
         const hero = el("div", "hero" + (rep.warnings.length ? " warn" : (rep.total_events ? " ok" : "")));
@@ -1412,7 +1429,17 @@
       const curTS = vis[idx] && vis[idx].timestamp ? vis[idx].timestamp : firstTS;
       const elapsed = firstTS && curTS >= firstTS ? formatDuration(curTS - firstTS) : "0ms";
       const errs = vis.filter(isErrorLike).length;
-      $("pbMeta").textContent = `Step ${idx + 1} / ${total} · ${elapsed}` + (errs ? ` · ${errs} err` : "");
+      let tokSum = 0;
+      for (const ev of vis) {
+        const p = ev.payload;
+        if (p && typeof p === "object") {
+          tokSum += (Number(p.input_tokens) || 0) + (Number(p.output_tokens) || 0) + (Number(p.cache_read_tokens) || 0);
+        }
+      }
+      const parts = [`Step ${idx + 1} / ${total}`, elapsed];
+      if (tokSum > 0) parts.push(`${formatTokens(tokSum)} tok`);
+      if (errs > 0) parts.push(`${errs} err`);
+      $("pbMeta").textContent = parts.join(" · ");
 
       const alertText = detectPlaybackAlert(vis);
       const alertEl = $("pbAlert");
@@ -1553,6 +1580,17 @@
       }
     }
 
+    function scheduleInsightsRefresh() {
+      if (state.insightsTimer) return;
+      state.insightsTimer = setTimeout(() => {
+        state.insightsTimer = null;
+        const activeTab = document.querySelector('.tab[aria-selected="true"]');
+        if (activeTab && activeTab.id === "tabInsights" && state.topic) {
+          loadInsights(state.topic);
+        }
+      }, 1500);
+    }
+
     function addEvent(e) {
       if (!e || state.seen.has(e.offset)) return;
       state.seen.add(e.offset);
@@ -1566,6 +1604,7 @@
         renderTrace();
       }
       updatePlaybackUI();
+      if (state.liveInitialDone) scheduleInsightsRefresh();
     }
 
     function buildFilterQuery() {
@@ -1605,6 +1644,8 @@
           return;
         }
         setStatus("live", "live · " + state.topic);
+        state.liveInitialDone = false;
+        setTimeout(() => { state.liveInitialDone = true; }, 600);
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
