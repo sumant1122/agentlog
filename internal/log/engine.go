@@ -301,6 +301,100 @@ func (l *FileEventLog) AppendWithStatus(topic string, event events.Event) (int64
 	return event.Offset, false, nil
 }
 
+// DeleteByProducer removes all events matching producer from topic (or all events if producer is empty).
+// It rewrites the log atomically and refreshes cached offsets, indexes, and idempotency keys.
+func (l *FileEventLog) DeleteByProducer(topic, producer string) (int, error) {
+	if err := events.ValidateName(topic); err != nil {
+		return 0, err
+	}
+
+	lock := l.getLock(topic)
+	lock.Lock()
+	defer lock.Unlock()
+
+	l.mu.Lock()
+	if f, ok := l.writers[topic]; ok {
+		_ = f.Close()
+		delete(l.writers, topic)
+	}
+	l.mu.Unlock()
+
+	path := l.filePath(topic)
+	src, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	var kept []events.Event
+	removed := 0
+	readErr := forEachJSONLLine(src, func(line []byte) (bool, error) {
+		var e events.Event
+		if jsonErr := json.Unmarshal(line, &e); jsonErr != nil {
+			return false, nil
+		}
+		if producer == "" || e.Producer == producer {
+			removed++
+			return false, nil
+		}
+		kept = append(kept, e)
+		return false, nil
+	})
+	_ = src.Close()
+	if readErr != nil {
+		return 0, readErr
+	}
+
+	if removed == 0 {
+		return 0, nil
+	}
+
+	tmp, err := os.CreateTemp(l.dir, topic+".*.tmp")
+	if err != nil {
+		return 0, err
+	}
+	tmpName := tmp.Name()
+	for _, e := range kept {
+		data, err := json.Marshal(e)
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return 0, err
+		}
+		data = append(data, '\n')
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return 0, err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return 0, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return 0, err
+	}
+
+	// Clear caches so the next read/append re-hydrates accurately from disk.
+	l.mu.Lock()
+	delete(l.offsets, topic)
+	delete(l.fileSizes, topic)
+	delete(l.indexes, topic)
+	delete(l.idempotency, topic)
+	l.mu.Unlock()
+
+	return removed, nil
+}
+
 // IndexLen returns the number of sparse index entries currently cached for a topic.
 func (l *FileEventLog) IndexLen(topic string) int {
 	l.mu.Lock()

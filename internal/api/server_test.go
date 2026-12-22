@@ -522,3 +522,30 @@ func TestAnalyzeEndpointDetectsLoop(t *testing.T) {
 		t.Fatalf("unexpected analyze report: %+v", rep)
 	}
 }
+
+func TestDeleteEventsEndpoint(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	publishEvent(t, ts.URL, "agents", events.Event{Producer: "codex", Type: "step"})
+	publishEvent(t, ts.URL, "agents", events.Event{Producer: "claude", Type: "step"})
+
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/topics/agents/events?producer=codex", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	var out struct {
+		Removed int `json:"removed"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Removed != 1 {
+		t.Fatalf("expected removed=1, got %d", out.Removed)
+	}
+}

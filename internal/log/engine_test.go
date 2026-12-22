@@ -255,3 +255,33 @@ func TestSparseOffsetIndexSeek(t *testing.T) {
 		t.Fatalf("unexpected events after reopen seek: len=%d first=%d last=%d", len(got2), got2[0].Offset, got2[len(got2)-1].Offset)
 	}
 }
+
+func TestDeleteByProducer(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewFileEventLog(dir)
+	if err != nil {
+		t.Fatalf("NewFileEventLog: %v", err)
+	}
+	l.SetSyncWrites(false)
+	t.Cleanup(func() { _ = l.Close() })
+
+	_, _ = l.Append("agents", events.Event{Producer: "codex", Type: "a"})
+	_, _ = l.Append("agents", events.Event{Producer: "antigravity", Type: "b"})
+	_, _ = l.Append("agents", events.Event{Producer: "codex", Type: "c"})
+
+	removed, err := l.DeleteByProducer("agents", "codex")
+	if err != nil || removed != 2 {
+		t.Fatalf("expected removed=2, got %d err=%v", removed, err)
+	}
+
+	remaining, err := l.ReadFrom("agents", 0)
+	if err != nil || len(remaining) != 1 || remaining[0].Producer != "antigravity" {
+		t.Fatalf("unexpected remaining events: %+v err=%v", remaining, err)
+	}
+
+	// Next append continues monotonically past the highest surviving offset.
+	nextOff, err := l.Append("agents", events.Event{Producer: "claude", Type: "d"})
+	if err != nil || nextOff != 3 {
+		t.Fatalf("expected next offset 3, got %d err=%v", nextOff, err)
+	}
+}

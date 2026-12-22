@@ -461,6 +461,37 @@
     }
     .trace-node.is-current { padding-right: 10px; background: var(--accent-soft); }
 
+    .agent-filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .agent-pill {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .agent-pill:hover { background: var(--surface-hover); color: var(--text); }
+    .agent-pill.active {
+      background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+      color: var(--accent);
+    }
+    .danger-btn {
+      color: var(--err);
+      border-color: color-mix(in srgb, var(--err) 35%, transparent);
+      background: var(--err-soft);
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 999px;
+    }
+    .danger-btn:hover { filter: brightness(1.06); }
+
     /* KPI Grid */
     .kpi-grid {
       display: grid;
@@ -824,6 +855,14 @@
           <button id="tabTrace" class="tab" role="tab" aria-selected="false" aria-controls="panelTrace" type="button">Trace Tree</button>
         </div>
 
+        <div id="agentFilterBar" class="agent-filter-bar" role="group" aria-label="Filter by AI tool">
+          <button type="button" class="agent-pill active" data-agent="">All</button>
+          <button type="button" class="agent-pill" data-agent="claude">Claude</button>
+          <button type="button" class="agent-pill" data-agent="codex">Codex</button>
+          <button type="button" class="agent-pill" data-agent="antigravity">Antigravity</button>
+          <button type="button" id="deleteAgentLogsBtn" class="danger-btn hidden">Delete logs</button>
+        </div>
+
         <div id="filterBar" class="filters hidden">
           <input id="filterType" type="text" placeholder="Filter action" aria-label="Filter by action" style="width:128px">
           <input id="filterProducer" type="text" placeholder="Filter tool" aria-label="Filter by AI tool" style="width:120px">
@@ -874,6 +913,7 @@
   <script>
     const state = {
       topic: "",
+      agentFilter: "",
       events: [],
       seen: new Set(),
       abort: null,
@@ -1042,7 +1082,8 @@
         return;
       }
       try {
-        const res = await fetch(`/topics/${encodeURIComponent(topic)}/analyze`, { headers: authHeaders() });
+        const q = state.agentFilter ? `?producer=${encodeURIComponent(state.agentFilter)}` : "";
+        const res = await fetch(`/topics/${encodeURIComponent(topic)}/analyze${q}`, { headers: authHeaders() });
         if (!res.ok) return;
         const rep = await res.json();
 
@@ -1466,7 +1507,7 @@
       const q = new URLSearchParams();
       q.set("offset", "0");
       const t = $("filterType").value.trim();
-      const p = $("filterProducer").value.trim();
+      const p = state.agentFilter || $("filterProducer").value.trim();
       const tr = $("filterTrace").value.trim();
       if (t) q.set("type", t);
       if (p) q.set("producer", p);
@@ -1573,7 +1614,7 @@
       $("filterType").value = "";
       $("filterProducer").value = "";
       $("filterTrace").value = "";
-      connectStream();
+      setAgentFilter("");
     });
 
     $("publishForm").addEventListener("submit", async (ev) => {
@@ -1607,6 +1648,41 @@
           loadTopics();
           loadInsights(topic);
         }
+      }
+    });
+
+    function setAgentFilter(agent) {
+      state.agentFilter = agent;
+      $("filterProducer").value = agent;
+      document.querySelectorAll("#agentFilterBar .agent-pill").forEach((b) => {
+        b.classList.toggle("active", (b.dataset.agent || "") === agent);
+      });
+      const delBtn = $("deleteAgentLogsBtn");
+      if (agent) {
+        delBtn.textContent = `Delete ${agent} logs`;
+        delBtn.classList.remove("hidden");
+      } else {
+        delBtn.classList.add("hidden");
+      }
+      loadInsights(state.topic);
+      connectStream();
+    }
+
+    document.querySelectorAll("#agentFilterBar .agent-pill").forEach((btn) => {
+      btn.addEventListener("click", () => setAgentFilter(btn.dataset.agent || ""));
+    });
+
+    $("deleteAgentLogsBtn").addEventListener("click", async () => {
+      const agent = state.agentFilter;
+      if (!agent || !state.topic) return;
+      if (!confirm(`Delete all recorded "${agent}" logs from "${state.topic}"? This cannot be undone.`)) return;
+      const res = await fetch(
+        `/topics/${encodeURIComponent(state.topic)}/events?producer=${encodeURIComponent(agent)}`,
+        { method: "DELETE", headers: authHeaders() }
+      );
+      if (res.ok) {
+        setAgentFilter("");
+        await loadTopics();
       }
     });
 

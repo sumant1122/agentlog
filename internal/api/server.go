@@ -651,6 +651,26 @@ func (s *Server) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, analyzer.Analyze(topic, list))
 }
 
+func (s *Server) HandleDeleteEvents(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	if err := events.ValidateName(topic); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	producer := r.URL.Query().Get("producer")
+	removed, err := s.engine.DeleteByProducer(topic, producer)
+	if err != nil {
+		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"topic":    topic,
+		"producer": producer,
+		"removed":  removed,
+		"status":   "deleted",
+	})
+}
+
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ui", http.StatusFound)
@@ -661,6 +681,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /topics/{topic}/info", s.HandleTopicInfo)
 	mux.HandleFunc("GET /topics/{topic}/analyze", s.HandleAnalyze)
 	mux.HandleFunc("POST /topics/{topic}/events", s.HandlePublish)
+	mux.HandleFunc("DELETE /topics/{topic}/events", s.HandleDeleteEvents)
 	mux.HandleFunc("GET /topics/{topic}/replay", s.HandleReplay)
 	mux.HandleFunc("GET /topics/{topic}/subscribe", s.HandleSubscribe)
 	mux.HandleFunc("GET /topics/{topic}/await", s.HandleAwait)
