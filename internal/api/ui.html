@@ -111,6 +111,66 @@
       }
     }
 
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-elev: var(--surface-elev-light);
+      --surface-hover: var(--surface-hover-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --accent-soft: var(--accent-soft-light);
+      --ok: var(--ok-light);
+      --ok-soft: var(--ok-soft-light);
+      --warn: var(--warn-light);
+      --warn-soft: var(--warn-soft-light);
+      --err: var(--err-light);
+      --err-soft: var(--err-soft-light);
+      --claude: var(--claude-light);
+      --codex: var(--codex-light);
+      --ag: var(--ag-light);
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: var(--bg-dark);
+      --surface: var(--surface-dark);
+      --surface-elev: var(--surface-elev-dark);
+      --surface-hover: var(--surface-hover-dark);
+      --border: var(--border-dark);
+      --text: var(--text-dark);
+      --muted: var(--muted-dark);
+      --accent: var(--accent-dark);
+      --accent-soft: var(--accent-soft-dark);
+      --ok: var(--ok-dark);
+      --ok-soft: var(--ok-soft-dark);
+      --warn: var(--warn-dark);
+      --warn-soft: var(--warn-soft-dark);
+      --err: var(--err-dark);
+      --err-soft: var(--err-soft-dark);
+      --claude: var(--claude-dark);
+      --codex: var(--codex-dark);
+      --ag: var(--ag-dark);
+    }
+
+    select {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+      border-color: var(--accent);
+    }
+
     * { box-sizing: border-box; }
     html, body { height: 100%; }
     body {
@@ -828,6 +888,7 @@
     </span>
     <span class="spacer"></span>
     <input id="tokenInput" type="password" class="hidden" placeholder="Enter access token" aria-label="Optional access token" style="width:165px">
+    <button id="themeToggleBtn" type="button" title="Toggle light or dark mode" aria-label="Toggle light or dark mode">◐ Theme</button>
     <button id="refreshBtn" type="button">Refresh</button>
   </header>
 
@@ -856,12 +917,14 @@
         </div>
 
         <div id="agentFilterBar" class="agent-filter-bar" role="group" aria-label="Filter by AI tool">
-          <button type="button" class="agent-pill active" data-agent="">All</button>
-          <button type="button" class="agent-pill" data-agent="claude">Claude</button>
-          <button type="button" class="agent-pill" data-agent="codex">Codex</button>
-          <button type="button" class="agent-pill" data-agent="antigravity">Antigravity</button>
-          <button type="button" class="agent-pill" data-agent="opencode">OpenCode</button>
-          <button type="button" class="agent-pill" data-agent="hermes">Hermes</button>
+          <select id="agentSelect" aria-label="Select AI tool">
+            <option value="">All AI tools</option>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="opencode">OpenCode</option>
+            <option value="hermes">Hermes</option>
+          </select>
           <button type="button" id="deleteAgentLogsBtn" class="danger-btn hidden">Delete logs</button>
         </div>
 
@@ -1653,12 +1716,38 @@
       }
     });
 
+    function applyTheme(theme) {
+      const btn = $("themeToggleBtn");
+      if (theme === "dark" || theme === "light") {
+        document.documentElement.setAttribute("data-theme", theme);
+        if (btn) btn.textContent = theme === "dark" ? "☀ Light" : "☾ Dark";
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+        const sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        if (btn) btn.textContent = sysDark ? "☀ Light" : "☾ Dark";
+      }
+    }
+
+    const savedTheme = localStorage.getItem("agentlog_theme");
+    applyTheme(savedTheme);
+    if (window.matchMedia) {
+      window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+        if (!localStorage.getItem("agentlog_theme")) applyTheme(null);
+      });
+    }
+    $("themeToggleBtn").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme");
+      const sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const isDark = cur ? cur === "dark" : sysDark;
+      const next = isDark ? "light" : "dark";
+      localStorage.setItem("agentlog_theme", next);
+      applyTheme(next);
+    });
+
     function setAgentFilter(agent) {
       state.agentFilter = agent;
       $("filterProducer").value = agent;
-      document.querySelectorAll("#agentFilterBar .agent-pill").forEach((b) => {
-        b.classList.toggle("active", (b.dataset.agent || "") === agent);
-      });
+      $("agentSelect").value = agent;
       const delBtn = $("deleteAgentLogsBtn");
       if (agent) {
         delBtn.textContent = `Delete ${agent} logs`;
@@ -1670,9 +1759,7 @@
       connectStream();
     }
 
-    document.querySelectorAll("#agentFilterBar .agent-pill").forEach((btn) => {
-      btn.addEventListener("click", () => setAgentFilter(btn.dataset.agent || ""));
-    });
+    $("agentSelect").addEventListener("change", (e) => setAgentFilter(e.target.value || ""));
 
     $("deleteAgentLogsBtn").addEventListener("click", async () => {
       const agent = state.agentFilter;
