@@ -354,6 +354,44 @@
     }
     .panel[hidden] { display: none; }
 
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .hero.warn {
+      background: var(--warn-soft);
+      border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+    }
+    .hero.ok {
+      background: var(--ok-soft);
+      border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+    }
+    .hero-title { font-size: 15px; font-weight: 700; margin: 0 0 3px 0; }
+    .hero-sub { font-size: 13px; color: var(--muted); margin: 0; }
+    .card-sub { font-size: 12px; color: var(--muted); margin: -6px 0 10px 0; }
+    .event-summary {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--text);
+      margin: 2px 0 6px 0;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    details.raw-json summary {
+      cursor: pointer;
+      font-size: 11.5px;
+      color: var(--muted);
+      user-select: none;
+    }
+    details.raw-json[open] summary { margin-bottom: 6px; }
+    .hidden { display: none !important; }
+
     /* KPI Grid */
     .kpi-grid {
       display: grid;
@@ -637,7 +675,7 @@
       <span id="connText">starting</span>
     </span>
     <span class="spacer"></span>
-    <input id="tokenInput" type="password" placeholder="Optional password" aria-label="Optional access token" style="width:165px">
+    <input id="tokenInput" type="password" class="hidden" placeholder="Enter access token" aria-label="Optional access token" style="width:165px">
     <button id="refreshBtn" type="button">Refresh</button>
   </header>
 
@@ -665,7 +703,7 @@
           <button id="tabTrace" class="tab" role="tab" aria-selected="false" aria-controls="panelTrace" type="button">Trace Tree</button>
         </div>
 
-        <div class="filters">
+        <div id="filterBar" class="filters hidden">
           <input id="filterType" type="text" placeholder="Filter action" aria-label="Filter by action" style="width:128px">
           <input id="filterProducer" type="text" placeholder="Filter tool" aria-label="Filter by AI tool" style="width:120px">
           <input id="filterTrace" type="text" placeholder="Filter session" aria-label="Filter by session" style="width:140px">
@@ -761,14 +799,30 @@
       return false;
     }
 
+    function describeEvent(e) {
+      const p = (e.payload && typeof e.payload === "object") ? e.payload : {};
+      if (p.command) return `Ran command: ${p.command}`;
+      if (p.file && p.tool) return `Used ${p.tool} on ${p.file}`;
+      if (p.file) return `Touched file: ${p.file}`;
+      if (p.tool) return `Used tool: ${p.tool}`;
+      if (p.preview) return String(p.preview);
+      if (p.error) return `Error: ${p.error}`;
+      if (p.goal) return `Goal: ${p.goal}`;
+      if (p.summary) return String(p.summary);
+      if (p.status) return `${(e.type || "Step").replace(/_/g, " ")} (${p.status})`;
+      if (typeof e.payload === "string" && e.payload.trim()) return e.payload.trim();
+      return (e.type || "Activity recorded").replace(/_/g, " ");
+    }
+
     async function loadTopics() {
       const list = $("topicsList");
       list.replaceChildren();
       try {
         const res = await fetch("/topics", { headers: authHeaders() });
         if (!res.ok) {
+          if (res.status === 401) $("tokenInput").classList.remove("hidden");
           setStatus("err", res.status === 401 ? "locked" : "error " + res.status);
-          list.appendChild(el("div", "empty", res.status === 401 ? "Enter password above" : "Could not load streams"));
+          list.appendChild(el("div", "empty", res.status === 401 ? "Enter token above" : "Could not load streams"));
           return;
         }
         const data = await res.json();
@@ -829,6 +883,28 @@
         const res = await fetch(`/topics/${encodeURIComponent(topic)}/analyze`, { headers: authHeaders() });
         if (!res.ok) return;
         const rep = await res.json();
+
+        // Plain-English Hero Summary
+        const hero = el("div", "hero" + (rep.warnings.length ? " warn" : (rep.total_events ? " ok" : "")));
+        const heroText = el("div", "");
+        if (!rep.total_events) {
+          heroText.appendChild(el("p", "hero-title", "Watching for AI coding activity…"));
+          heroText.appendChild(el("p", "hero-sub", "Open Claude Code, Codex, or Antigravity and start a task — steps will show up here automatically."));
+        } else if (rep.warnings.length) {
+          heroText.appendChild(el("p", "hero-title", `Heads up: ${rep.warnings.length} possible loop or error streak detected`));
+          heroText.appendChild(el("p", "hero-sub", "Click any session below to see what the AI repeated and where it got stuck."));
+        } else {
+          heroText.appendChild(el("p", "hero-title", "Everything looks healthy"));
+          heroText.appendChild(el("p", "hero-sub", `Tracking ${rep.total_events} steps across ${rep.total_traces} sessions with no loops detected.`));
+        }
+        hero.appendChild(heroText);
+        if (rep.total_events) {
+          const jumpBtn = el("button", "primary", "View Live Feed");
+          jumpBtn.type = "button";
+          jumpBtn.addEventListener("click", () => activateTab("tabStream"));
+          hero.appendChild(jumpBtn);
+        }
+        panel.appendChild(hero);
 
         // KPI Cards
         const kpis = el("div", "kpi-grid");
@@ -950,7 +1026,12 @@
         meta.appendChild(el("span", "event-time mono", formatTime(e.timestamp)));
         card.appendChild(meta);
 
-        card.appendChild(el("pre", "event-payload", JSON.stringify(e.payload ?? null, null, 2)));
+        card.appendChild(el("div", "event-summary", describeEvent(e)));
+
+        const details = el("details", "raw-json");
+        details.appendChild(el("summary", "", "Technical details"));
+        details.appendChild(el("pre", "event-payload", JSON.stringify(e.payload ?? null, null, 2)));
+        card.appendChild(details);
         panel.appendChild(card);
       }
     }
@@ -990,7 +1071,7 @@
           node.style.marginLeft = (depth * 20) + "px";
           node.appendChild(el("span", "badge", "#" + e.offset));
           if (e.producer) node.appendChild(agentBadge(e.producer));
-          node.appendChild(el("span", "event-type", e.type || "step"));
+          node.appendChild(el("span", "event-type", describeEvent(e)));
           node.appendChild(el("span", "event-time", formatTime(e.timestamp)));
           group.appendChild(node);
         }
@@ -1073,7 +1154,12 @@
         btn.setAttribute("aria-selected", String(active));
         $(btn.getAttribute("aria-controls")).hidden = !active;
       }
-      if (tabId === "tabInsights") loadInsights(state.topic);
+      if (tabId === "tabInsights") {
+        $("filterBar").classList.add("hidden");
+        loadInsights(state.topic);
+      } else {
+        $("filterBar").classList.remove("hidden");
+      }
     }
 
     tabs.forEach((id, idx) => {
