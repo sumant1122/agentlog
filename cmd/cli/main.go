@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agentlog/agentlog/pkg/events"
 )
@@ -194,6 +196,32 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "analyze":
+		fs := flag.NewFlagSet("analyze", flag.ExitOnError)
+		srv := fs.String("server", serverURL, "agentlog server URL")
+		traceID := fs.String("trace-id", "", "optional trace_id filter")
+		_ = fs.Parse(args)
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "Usage: agentlog analyze [--server URL] [--trace-id ID] <topic>")
+			os.Exit(1)
+		}
+		analyzeTopic(strings.TrimRight(*srv, "/"), fs.Arg(0), *traceID)
+
+	case "record":
+		fs := flag.NewFlagSet("record", flag.ExitOnError)
+		srv := fs.String("server", serverURL, "agentlog server URL")
+		topic := fs.String("topic", "runs", "topic to record into")
+		producer := fs.String("producer", "agent", "producer label")
+		traceID := fs.String("trace-id", "", "trace_id (defaults to run-<unix_ms>)")
+		_ = fs.Parse(args)
+		cmdArgs := fs.Args()
+		if len(cmdArgs) == 0 {
+			fmt.Fprintln(os.Stderr, "Usage: agentlog record [flags] -- <command> [args...]")
+			os.Exit(1)
+		}
+		code := recordCommand(strings.TrimRight(*srv, "/"), *topic, *producer, *traceID, cmdArgs)
+		os.Exit(code)
+
 	default:
 		printUsage()
 		os.Exit(1)
@@ -203,6 +231,8 @@ func main() {
 func printUsage() {
 	fmt.Println("agentlog CLI (set AGENTLOG_URL or --server to override http://localhost:8080)")
 	fmt.Println("Commands:")
+	fmt.Println("  record [flags] -- <command> [args...]                        Record a command/agent run into the flight recorder")
+	fmt.Println("  analyze [--trace-id ID] <topic>                              Detect loops, failure streaks, and hotspots")
 	fmt.Println("  topics [--server URL]                                        List all topics")
 	fmt.Println("  info [--server URL] <topic>                                  Show topic info and consumer lag")
 	fmt.Println("  publish [flags] <topic> <type> [payload]                     Publish an event")
@@ -383,4 +413,102 @@ func replay(serverURL, topic string, offset int64, limit int, evType, producer, 
 		fmt.Fprintf(os.Stderr, "Error reading stream: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+type tailBuffer struct {
+	max  int
+	data []byte
+}
+
+func (tb *tailBuffer) Write(p []byte) (int, error) {
+	tb.data = append(tb.data, p...)
+	if len(tb.data) > tb.max {
+		tb.data = tb.data[len(tb.data)-tb.max:]
+	}
+	return len(p), nil
+}
+
+func postEventSilent(serverURL, topic string, e events.Event) int64 {
+	data, err := json.Marshal(e)
+	if err != nil {
+		return 0
+	}
+	target := fmt.Sprintf("%s/topics/%s/events", serverURL, url.PathEscape(topic))
+	resp, err := http.Post(target, "application/json", bytes.NewReader(data))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agentlog: failed to record event: %v\n", err)
+		return 0
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Offset int64 `json:"offset"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out.Offset
+}
+
+func analyzeTopic(serverURL, topic, traceID string) {
+	target := fmt.Sprintf("%s/topics/%s/analyze%s", serverURL, url.PathEscape(topic), buildQuery("", "", "", "", "", traceID))
+	printJSONResponse(target)
+}
+
+func recordCommand(serverURL, topic, producer, traceID string, cmdArgs []string) int {
+	if traceID == "" {
+		traceID = fmt.Sprintf("run-%d", time.Now().UnixMilli())
+	}
+	cwd, _ := os.Getwd()
+	fullCmd := strings.Join(cmdArgs, " ")
+
+	startOff := postEventSilent(serverURL, topic, events.Event{
+		Producer: producer,
+		Type:     "run_started",
+		TraceID:  traceID,
+		Payload: map[string]interface{}{
+			"command": fullCmd,
+			"cwd":     cwd,
+		},
+	})
+
+	stdoutTail := &tailBuffer{max: 8192}
+	stderrTail := &tailBuffer{max: 8192}
+
+	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = io.MultiWriter(os.Stdout, stdoutTail)
+	cmd.Stderr = io.MultiWriter(os.Stderr, stderrTail)
+
+	start := time.Now()
+	err := cmd.Run()
+	durationMS := time.Since(start).Milliseconds()
+
+	exitCode := 0
+	evType := "run_finished"
+	if err != nil {
+		evType = "run_failed"
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+
+	parentID := ""
+	if startOff > 0 {
+		parentID = strconv.FormatInt(startOff, 10)
+	}
+	postEventSilent(serverURL, topic, events.Event{
+		Producer: producer,
+		Type:     evType,
+		TraceID:  traceID,
+		ParentID: parentID,
+		Payload: map[string]interface{}{
+			"command":     fullCmd,
+			"exit_code":   exitCode,
+			"duration_ms": durationMS,
+			"stdout_tail": string(stdoutTail.data),
+			"stderr_tail": string(stderrTail.data),
+		},
+	})
+
+	return exitCode
 }

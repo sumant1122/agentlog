@@ -486,3 +486,39 @@ func TestQueueEndpointsClaimAckNackDLQ(t *testing.T) {
 		t.Fatalf("expected 204 when empty, got %d", st3)
 	}
 }
+
+func TestAnalyzeEndpointDetectsLoop(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	for i := 0; i < 3; i++ {
+		publishEvent(t, ts.URL, "runs", events.Event{
+			Producer: "coder",
+			Type:     "run_failed",
+			TraceID:  "tr-spin",
+			Payload:  map[string]interface{}{"command": "go test ./...", "exit_code": 1},
+		})
+	}
+
+	resp, err := http.Get(ts.URL + "/topics/runs/analyze")
+	if err != nil {
+		t.Fatalf("GET /analyze: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	var rep struct {
+		TotalEvents int `json:"total_events"`
+		TotalErrors int `json:"total_errors"`
+		Warnings    []struct {
+			Kind string `json:"kind"`
+		} `json:"warnings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rep); err != nil {
+		t.Fatalf("decode analyze: %v", err)
+	}
+	if rep.TotalEvents != 3 || rep.TotalErrors != 3 || len(rep.Warnings) < 1 {
+		t.Fatalf("unexpected analyze report: %+v", rep)
+	}
+}

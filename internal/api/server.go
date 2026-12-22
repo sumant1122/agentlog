@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentlog/agentlog/internal/analyzer"
 	"github.com/agentlog/agentlog/internal/broker"
 	"github.com/agentlog/agentlog/internal/log"
 	"github.com/agentlog/agentlog/internal/offsets"
@@ -629,6 +630,27 @@ func (s *Server) HandleNack(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
+	topic := r.PathValue("topic")
+	if err := events.ValidateName(topic); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	filter := parseFilter(r)
+	var list []events.Event
+	err := s.engine.StreamFromFiltered(topic, 0, 0, filter, func(e events.Event) error {
+		list = append(list, e)
+		return nil
+	})
+	if err != nil {
+		http.Error(w, "internal error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, analyzer.Analyze(topic, list))
+}
+
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ui", http.StatusFound)
@@ -637,6 +659,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", s.HandleHealthz)
 	mux.HandleFunc("GET /topics", s.HandleListTopics)
 	mux.HandleFunc("GET /topics/{topic}/info", s.HandleTopicInfo)
+	mux.HandleFunc("GET /topics/{topic}/analyze", s.HandleAnalyze)
 	mux.HandleFunc("POST /topics/{topic}/events", s.HandlePublish)
 	mux.HandleFunc("GET /topics/{topic}/replay", s.HandleReplay)
 	mux.HandleFunc("GET /topics/{topic}/subscribe", s.HandleSubscribe)

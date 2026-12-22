@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>AgentLog — Live Event Bus &amp; Trace Explorer</title>
+  <title>AgentLog — Local Flight Recorder for AI Coding Agents</title>
   <style>
     :root {
       --bg-light: #f6f7f9;
@@ -294,7 +294,7 @@
 </head>
 <body>
   <header>
-    <span class="brand mono">agentlog</span>
+    <span class="brand mono">agentlog · flight recorder</span>
     <span id="connStatus" class="status" aria-live="polite">
       <span class="dot"></span>
       <span id="connText">idle</span>
@@ -326,11 +326,13 @@
       </div>
 
       <div class="tablist" role="tablist" aria-label="Event views">
-        <button id="tabStream" class="tab" role="tab" aria-selected="true" aria-controls="panelStream" type="button">Live Stream</button>
+        <button id="tabInsights" class="tab" role="tab" aria-selected="true" aria-controls="panelInsights" type="button">Insights</button>
+        <button id="tabStream" class="tab" role="tab" aria-selected="false" aria-controls="panelStream" type="button">Live Stream</button>
         <button id="tabTrace" class="tab" role="tab" aria-selected="false" aria-controls="panelTrace" type="button">Trace Tree</button>
       </div>
 
-      <section id="panelStream" class="panel" role="tabpanel" aria-labelledby="tabStream"></section>
+      <section id="panelInsights" class="panel" role="tabpanel" aria-labelledby="tabInsights"></section>
+      <section id="panelStream" class="panel" role="tabpanel" aria-labelledby="tabStream" hidden></section>
       <section id="panelTrace" class="panel" role="tabpanel" aria-labelledby="tabTrace" hidden></section>
 
       <details class="publish-box">
@@ -443,10 +445,77 @@
       } catch (_) {}
     }
 
+    async function loadInsights(topic) {
+      const panel = $("panelInsights");
+      panel.replaceChildren();
+      if (!topic) {
+        panel.appendChild(el("div", "empty", "Select a topic to inspect flight-recorder insights"));
+        return;
+      }
+      try {
+        const res = await fetch(`/topics/${encodeURIComponent(topic)}/analyze`, { headers: authHeaders() });
+        if (!res.ok) return;
+        const rep = await res.json();
+
+        const stats = el("div", "toolbar");
+        stats.appendChild(el("span", "badge mono", `events: ${rep.total_events}`));
+        stats.appendChild(el("span", "badge mono", `traces: ${rep.total_traces}`));
+        stats.appendChild(el("span", "badge mono" + (rep.total_errors > 0 ? " lag" : ""), `errors: ${rep.total_errors}`));
+        stats.appendChild(el("span", "badge mono" + (rep.warnings.length > 0 ? " lag" : ""), `warnings: ${rep.warnings.length}`));
+        panel.appendChild(stats);
+
+        if (rep.warnings && rep.warnings.length) {
+          const warnBox = el("div", "event-card");
+          warnBox.appendChild(el("div", "section-title", "Detected Anomalies"));
+          for (const w of rep.warnings) {
+            const row = el("div", "group-row mono");
+            row.appendChild(el("span", "", `[${w.trace_id}] ${w.message}`));
+            row.appendChild(el("span", "badge lag", w.kind));
+            warnBox.appendChild(row);
+          }
+          panel.appendChild(warnBox);
+        }
+
+        if (rep.hotspots && rep.hotspots.length) {
+          const hotBox = el("div", "event-card");
+          hotBox.appendChild(el("div", "section-title", "Hotspots (most touched files / commands / tools)"));
+          for (const h of rep.hotspots) {
+            const row = el("div", "group-row mono");
+            row.appendChild(el("span", "", h.key));
+            row.appendChild(el("span", "badge", `×${h.count}`));
+            hotBox.appendChild(row);
+          }
+          panel.appendChild(hotBox);
+        }
+
+        const traceBox = el("div", "event-card");
+        traceBox.appendChild(el("div", "section-title", "Runs / Traces (click to filter)"));
+        if (!rep.traces || !rep.traces.length) {
+          traceBox.appendChild(el("div", "empty", "No recorded traces yet"));
+        } else {
+          for (const t of rep.traces) {
+            const btn = el("button", "topic-item mono");
+            btn.type = "button";
+            btn.appendChild(el("span", "", `${t.trace_id} · ${t.events} events · ${t.duration_ms}ms`));
+            const meta = t.warnings.length ? `${t.warnings.length} warn` : (t.errors ? `${t.errors} err` : "ok");
+            btn.appendChild(el("span", "badge" + ((t.errors || t.warnings.length) ? " lag" : ""), meta));
+            btn.addEventListener("click", () => {
+              $("filterTrace").value = t.trace_id === "(no trace_id)" ? "" : t.trace_id;
+              activateTab("tabTrace");
+              connectStream();
+            });
+            traceBox.appendChild(btn);
+          }
+        }
+        panel.appendChild(traceBox);
+      } catch (_) {}
+    }
+
     function selectTopic(name) {
       state.topic = name;
       $("pubTopic").value = name;
       loadTopics();
+      loadInsights(name);
       connectStream();
     }
 
@@ -580,28 +649,37 @@
       }
     }
 
+    const tabs = ["tabInsights", "tabStream", "tabTrace"];
     function activateTab(tabId) {
-      const stream = tabId === "tabStream";
-      $("tabStream").setAttribute("aria-selected", String(stream));
-      $("tabTrace").setAttribute("aria-selected", String(!stream));
-      $("panelStream").hidden = !stream;
-      $("panelTrace").hidden = stream;
+      for (const id of tabs) {
+        const active = id === tabId;
+        const btn = $(id);
+        btn.setAttribute("aria-selected", String(active));
+        $(btn.getAttribute("aria-controls")).hidden = !active;
+      }
+      if (tabId === "tabInsights") loadInsights(state.topic);
     }
 
-    $("tabStream").addEventListener("click", () => activateTab("tabStream"));
-    $("tabTrace").addEventListener("click", () => activateTab("tabTrace"));
-    $("tabStream").addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight") { activateTab("tabTrace"); $("tabTrace").focus(); }
-    });
-    $("tabTrace").addEventListener("keydown", (e) => {
-      if (e.key === "ArrowLeft") { activateTab("tabStream"); $("tabStream").focus(); }
+    tabs.forEach((id, idx) => {
+      $(id).addEventListener("click", () => activateTab(id));
+      $(id).addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight") {
+          const next = tabs[(idx + 1) % tabs.length];
+          activateTab(next);
+          $(next).focus();
+        } else if (e.key === "ArrowLeft") {
+          const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+          activateTab(prev);
+          $(prev).focus();
+        }
+      });
     });
 
     $("tokenInput").addEventListener("change", () => {
       state.token = $("tokenInput").value.trim();
       if (state.token) sessionStorage.setItem("agentlog_token", state.token);
       else sessionStorage.removeItem("agentlog_token");
-      loadTopics().then(connectStream);
+      loadTopics().then(() => { loadInsights(state.topic); connectStream(); });
     });
     $("refreshBtn").addEventListener("click", () => loadTopics());
     $("applyFilterBtn").addEventListener("click", () => connectStream());
@@ -644,7 +722,7 @@
       }
     });
 
-    loadTopics().then(connectStream);
+    loadTopics().then(() => { loadInsights(state.topic); connectStream(); });
   </script>
 </body>
 </html>
