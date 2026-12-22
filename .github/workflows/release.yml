@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release Assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify tests
+        run: go test -race ./...
+
+      - name: Build release archives
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          TARGETS=(
+            "darwin/arm64"
+            "darwin/amd64"
+            "linux/arm64"
+            "linux/amd64"
+            "windows/amd64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+
+            OUT="dist/agentlog_${VERSION}_${GOOS}_${GOARCH}"
+            mkdir -p "$OUT"
+            echo "Building $GOOS/$GOARCH..."
+
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$OUT/agentlog-server${EXT}" ./cmd/server
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$OUT/agentlog${EXT}" ./cmd/cli
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$OUT/agentlog-mcp${EXT}" ./cmd/mcp
+            cp README.md LICENSE "$OUT/"
+
+            if [ "$GOOS" = "windows" ]; then
+              (cd dist && zip -qr "agentlog_${VERSION}_${GOOS}_${GOARCH}.zip" "agentlog_${VERSION}_${GOOS}_${GOARCH}")
+            else
+              tar -C dist -czf "dist/agentlog_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "agentlog_${VERSION}_${GOOS}_${GOARCH}"
+            fi
+            rm -rf "$OUT"
+          done
+
+          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "AgentLog ${GITHUB_REF_NAME}" \
+            --generate-notes
