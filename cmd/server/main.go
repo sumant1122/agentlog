@@ -17,6 +17,7 @@ import (
 	"github.com/agentlog/agentlog/internal/broker"
 	engine "github.com/agentlog/agentlog/internal/log"
 	"github.com/agentlog/agentlog/internal/offsets"
+	"github.com/agentlog/agentlog/internal/watcher"
 )
 
 func requestLogger(logger *slog.Logger, next http.Handler) http.Handler {
@@ -37,6 +38,10 @@ func main() {
 	dataDir := flag.String("data", "data", "data directory")
 	syncWrites := flag.Bool("sync", true, "fsync topic log file after each append")
 	token := flag.String("token", os.Getenv("AGENTLOG_TOKEN"), "optional bearer token for API auth (env: AGENTLOG_TOKEN)")
+	watchAgents := flag.Bool("watch-agents", true, "auto-discover and tail local Claude Code, Codex, and Antigravity sessions")
+	watchTopic := flag.String("watch-topic", watcher.DefaultTopic, "topic for auto-discovered agent session events")
+	backfillFiles := flag.Int("backfill-files", watcher.DefaultBackfillFiles, "recent session files per agent to backfill on startup")
+	backfillLines := flag.Int("backfill-lines", watcher.DefaultBackfillLines, "recent lines per backfilled session file")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -89,6 +94,22 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *watchAgents {
+		w := watcher.New(logEngine, eventBroker, watcher.Config{
+			Topic:         *watchTopic,
+			BackfillFiles: *backfillFiles,
+			BackfillLines: *backfillLines,
+			Sources:       watcher.DefaultSources(),
+			Logger:        logger,
+		})
+		go w.Start(ctx)
+		logger.Info("auto-discovery watcher enabled",
+			"topic", *watchTopic,
+			"backfill_files", *backfillFiles,
+			"backfill_lines", *backfillLines,
+		)
+	}
 
 	go func() {
 		<-ctx.Done()

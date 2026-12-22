@@ -24,7 +24,20 @@ When Claude Code, Cursor, Codex, Antigravity, or your own scripts burn steps, lo
 go run ./cmd/server -port 8080 -data ./data
 ```
 
-Open **http://localhost:8080/ui** (tabs: **Insights**, **Live Stream**, **Trace Tree**).
+Open **http://localhost:8080/ui**.
+
+**Auto-discovery is ON by default.** With zero hooks or restarts, `agentlog` scans and tails live `.jsonl` session logs from:
+- **Claude Code:** `~/.claude/projects/**/*.jsonl`
+- **Codex CLI:** `~/.codex/sessions/**/*.jsonl`
+- **Antigravity:** `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`
+
+On startup it backfills the last 25 lines of the 3 most recent sessions per agent into the `agents` topic (deduplicated with idempotency keys across restarts), then tails new events live.
+
+Optional watcher flags:
+- `-watch-agents=false` — disable auto-discovery
+- `-watch-topic=agents` — target topic for discovered sessions
+- `-backfill-files=3` — recent session files per agent to backfill on startup
+- `-backfill-lines=25` — recent lines per backfilled file
 
 ### 2. Record Any Agent or Command Run
 
