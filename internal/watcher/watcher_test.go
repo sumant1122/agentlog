@@ -93,3 +93,24 @@ func TestWatcherBackfillAndLiveTailNoDuplicates(t *testing.T) {
 		t.Fatalf("expected second event type tool_call, got %s", evs[1].Type)
 	}
 }
+
+func TestParseCustomSourceAndGenericNormalize(t *testing.T) {
+	src, err := ParseCustomSource("opencode=/tmp/opencode-logs")
+	if err != nil || src.Producer != "opencode" || src.Root != "/tmp/opencode-logs" {
+		t.Fatalf("unexpected custom source: %+v err=%v", src, err)
+	}
+	src2, err := ParseCustomSource("/tmp/myharness")
+	if err != nil || src2.Producer != "myharness" {
+		t.Fatalf("unexpected inferred producer: %+v err=%v", src2, err)
+	}
+
+	line := []byte(`{"type":"tool_call","model":"ollama/llama3","tool":"shell","command":"pytest","usage":{"input_tokens":100,"output_tokens":50}}`)
+	ev, ok := NormalizeLine("hermes", "/tmp/hermes/session.jsonl", 0, line)
+	if !ok || ev.Producer != "hermes" || ev.Type != "tool_call" {
+		t.Fatalf("unexpected generic event: %+v ok=%v", ev, ok)
+	}
+	p, ok := ev.Payload.(map[string]interface{})
+	if !ok || p["model"] != "ollama/llama3" || p["command"] != "pytest" || p["input_tokens"] != float64(100) {
+		t.Fatalf("unexpected generic payload: %+v", p)
+	}
+}

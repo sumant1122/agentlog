@@ -20,6 +20,14 @@ import (
 	"github.com/agentlog/agentlog/internal/watcher"
 )
 
+type stringList []string
+
+func (s *stringList) String() string { return fmt.Sprint([]string(*s)) }
+func (s *stringList) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
 func requestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -42,6 +50,8 @@ func main() {
 	watchTopic := flag.String("watch-topic", watcher.DefaultTopic, "topic for auto-discovered agent session events")
 	backfillFiles := flag.Int("backfill-files", watcher.DefaultBackfillFiles, "recent session files per agent to backfill on startup")
 	backfillLines := flag.Int("backfill-lines", watcher.DefaultBackfillLines, "recent lines per backfilled session file")
+	var watchDirs stringList
+	flag.Var(&watchDirs, "watch-dir", "extra log folder to watch (repeatable), format: name=/path/to/dir or /path/to/dir")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -95,17 +105,30 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if *watchAgents {
+	if *watchAgents || len(watchDirs) > 0 {
+		var sources []watcher.Source
+		if *watchAgents {
+			sources = append(sources, watcher.DefaultSources()...)
+		}
+		for _, spec := range watchDirs {
+			src, err := watcher.ParseCustomSource(spec)
+			if err != nil {
+				logger.Error("invalid -watch-dir flag", "value", spec, "err", err)
+				os.Exit(1)
+			}
+			sources = append(sources, src)
+		}
 		w := watcher.New(logEngine, eventBroker, watcher.Config{
 			Topic:         *watchTopic,
 			BackfillFiles: *backfillFiles,
 			BackfillLines: *backfillLines,
-			Sources:       watcher.DefaultSources(),
+			Sources:       sources,
 			Logger:        logger,
 		})
 		go w.Start(ctx)
 		logger.Info("auto-discovery watcher enabled",
 			"topic", *watchTopic,
+			"sources", len(sources),
 			"backfill_files", *backfillFiles,
 			"backfill_lines", *backfillLines,
 		)

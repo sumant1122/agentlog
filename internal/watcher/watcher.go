@@ -58,7 +58,38 @@ func DefaultSources() []Source {
 		{Producer: "claude", Root: filepath.Join(home, ".claude", "projects"), Suffix: ".jsonl"},
 		{Producer: "codex", Root: filepath.Join(home, ".codex", "sessions"), Suffix: ".jsonl"},
 		{Producer: "antigravity", Root: filepath.Join(home, ".gemini", "antigravity", "brain"), Suffix: "transcript.jsonl"},
+		{Producer: "opencode", Root: filepath.Join(home, ".local", "share", "opencode"), Suffix: ".jsonl"},
+		{Producer: "hermes", Root: filepath.Join(home, ".hermes", "sessions"), Suffix: ".jsonl"},
 	}
+}
+
+// ParseCustomSource parses "name=/path/to/dir" (or "/path/to/dir" defaulting producer to dir basename).
+func ParseCustomSource(spec string) (Source, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return Source{}, fmt.Errorf("empty watch-dir spec")
+	}
+	producer := ""
+	root := spec
+	if parts := strings.SplitN(spec, "=", 2); len(parts) == 2 {
+		producer = strings.TrimSpace(parts[0])
+		root = strings.TrimSpace(parts[1])
+	}
+	if root == "" {
+		return Source{}, fmt.Errorf("missing directory in watch-dir %q", spec)
+	}
+	if strings.HasPrefix(root, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			root = filepath.Join(home, root[2:])
+		}
+	}
+	if producer == "" {
+		producer = filepath.Base(filepath.Clean(root))
+		if producer == "" || producer == "." || producer == "/" {
+			producer = "custom"
+		}
+	}
+	return Source{Producer: producer, Root: root, Suffix: ".jsonl"}, nil
 }
 
 type Watcher struct {
@@ -367,15 +398,53 @@ func NormalizeLine(producer, path string, linePos int64, line []byte) (events.Ev
 	case "claude":
 		return normalizeClaude(ev, obj)
 	default:
-		ev.Timestamp = parseTimestamp(obj["timestamp"])
-		if t, ok := obj["type"].(string); ok && t != "" {
-			ev.Type = t
-		} else {
-			ev.Type = "log_entry"
-		}
-		ev.Payload = obj
-		return ev, true
+		return normalizeGeneric(ev, obj)
 	}
+}
+
+func normalizeGeneric(ev events.Event, obj map[string]interface{}) (events.Event, bool) {
+	ev.Timestamp = parseTimestamp(obj["timestamp"])
+	if ev.Timestamp == 0 {
+		ev.Timestamp = parseTimestamp(obj["created_at"])
+	}
+	if t, ok := obj["type"].(string); ok && t != "" {
+		ev.Type = t
+	} else if r, ok := obj["role"].(string); ok && r != "" {
+		ev.Type = r
+	} else {
+		ev.Type = "step"
+	}
+
+	payload := map[string]interface{}{}
+	// Copy common harness fields so Insights, hotspots, tokens, and cost work automatically.
+	for _, k := range []string{"model", "tool", "command", "cmd", "file", "path", "error", "status", "exit_code", "input_tokens", "output_tokens", "cache_read_tokens"} {
+		if v, ok := obj[k]; ok && v != nil {
+			if s, isStr := v.(string); isStr {
+				payload[k] = truncate(s)
+			} else {
+				payload[k] = v
+			}
+		}
+	}
+	if msg, ok := obj["content"].(string); ok && msg != "" {
+		payload["preview"] = truncate(msg)
+	} else if msg, ok := obj["message"].(string); ok && msg != "" {
+		payload["preview"] = truncate(msg)
+	}
+	if usage, ok := obj["usage"].(map[string]interface{}); ok {
+		if _, has := payload["input_tokens"]; !has {
+			if v, ok := usage["input_tokens"]; ok {
+				payload["input_tokens"] = v
+			}
+		}
+		if _, has := payload["output_tokens"]; !has {
+			if v, ok := usage["output_tokens"]; ok {
+				payload["output_tokens"] = v
+			}
+		}
+	}
+	ev.Payload = payload
+	return ev, true
 }
 
 func normalizeAntigravity(ev events.Event, obj map[string]interface{}) (events.Event, bool) {

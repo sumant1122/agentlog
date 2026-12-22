@@ -150,6 +150,15 @@ func extractTokens(e events.Event) (inTok, outTok, cachedTok int64, model string
 func estimateCostUSD(model string, inTok, outTok, cachedTok int64) float64 {
 	inRate, outRate := 2.0, 8.0 // sensible blended default
 	switch {
+	case strings.Contains(model, "ollama"), strings.Contains(model, "llama"),
+		strings.Contains(model, "mistral"), strings.Contains(model, "local"),
+		strings.Contains(model, "phi-"), strings.Contains(model, "gemma"):
+		// Local / open-weight self-hosted models default to $0 API cost.
+		return 0
+	case strings.Contains(model, "deepseek"):
+		inRate, outRate = 0.27, 1.10
+	case strings.Contains(model, "qwen"):
+		inRate, outRate = 0.30, 1.20
 	case strings.Contains(model, "opus"):
 		inRate, outRate = 15.0, 75.0
 	case strings.Contains(model, "sonnet"), strings.Contains(model, "claude"):
@@ -160,7 +169,11 @@ func estimateCostUSD(model string, inTok, outTok, cachedTok int64) float64 {
 		inRate, outRate = 0.15, 0.60
 	case strings.Contains(model, "gemini"), strings.Contains(model, "pro"):
 		inRate, outRate = 1.25, 5.0
-	case strings.Contains(model, "codex"), strings.Contains(model, "o3"), strings.Contains(model, "gpt-5"):
+	case strings.Contains(model, "codex"), strings.Contains(model, "o3"), strings.Contains(model, "o4"), strings.Contains(model, "gpt-5"):
+		inRate, outRate = 2.5, 10.0
+	case strings.Contains(model, "gpt-4o-mini"):
+		inRate, outRate = 0.15, 0.60
+	case strings.Contains(model, "gpt-4o"):
 		inRate, outRate = 2.5, 10.0
 	}
 	cachedRate := inRate * 0.1
