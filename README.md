@@ -1,106 +1,95 @@
 # AgentLog
 
 [![CI](https://github.com/sumant1122/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/sumant1122/agentlog/actions/workflows/ci.yml)
-![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)
-![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-success)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-**Zero-config local flight recorder for AI coding agents.**
+**A dashcam for your AI coding assistant.**
 
-Run one Go binary. Immediately see every **Claude Code**, **Codex CLI**, and **Antigravity** session running on your machine—with live timelines, loop detection, hotspots, trace trees, and plain `.jsonl` logs.
+AgentLog runs quietly on your computer and shows you what **Claude Code**, **Codex**, and **Antigravity** are doing—in one simple webpage.
 
-> No hooks. No agent restarts. No cloud account. No database.
-
----
-
-## The Problem
-
-AI coding agents run dozens of tool calls, edits, and shell commands in the background. When one gets stuck repeating a failing test, burns through steps, or breaks something across sessions, your choices are usually:
-
-- Scroll through messy terminal output, or
-- Ship every prompt and tool call to a third-party SaaS observability dashboard.
-
-**AgentLog takes a simpler approach:** watch the session logs your agents *already* write to disk, normalize them into a single append-only `.jsonl` black box, and give you instant local visibility in your browser.
+- **No setup or plugins** — just start it and it finds your running AI tools automatically.
+- **No cloud or account** — everything stays privately on your computer.
+- **Catches stuck AI** — warns you when an AI keeps repeating the same failed step.
 
 ---
 
-## 30-Second Quickstart
+## Why Use It?
+
+AI coding assistants work fast and do a lot behind the scenes. Sometimes they get stuck in a loop, retry the same mistake over and over, or change a file you didn't expect.
+
+AgentLog watches the activity logs your AI tools already save on your computer and turns them into an easy-to-read dashboard so you can see:
+
+- **Is my AI stuck?** Highlights repeated actions and streaks of errors.
+- **What did it touch the most?** Lists the files, commands, and tools used most often.
+- **What happened, step by step?** Shows a clean timeline of every session.
+- **Watch live.** Updates as your AI works—no need to keep refreshing.
+
+---
+
+## Quick Start
+
+1. Download and start AgentLog:
 
 ```bash
 git clone https://github.com/sumant1122/agentlog.git
 cd agentlog
-go run ./cmd/server -port 8080 -data ./data
+go run ./cmd/server
 ```
 
-Open **http://localhost:8080/ui** and select the **`agents`** topic.
+2. Open **http://localhost:8080/ui** in your browser.
+3. Click **`agents`** on the left.
 
-### Auto-Discovery (ON by default)
-
-On startup, AgentLog automatically discovers and tails:
-
-| Agent | Default Path |
-| :--- | :--- |
-| **Claude Code** | `~/.claude/projects/**/*.jsonl` |
-| **Codex CLI** | `~/.codex/sessions/**/*.jsonl` |
-| **Antigravity** | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` |
-
-It backfills the last 25 lines of the 3 most recent sessions per agent so the UI lights up immediately, skips older archives, and live-tails new lines every 2 seconds. Every ingested line gets a deterministic idempotency key (`watch:<hash>:<byte-pos>`), so restarts never create duplicates.
+That’s it. Your recent **Claude Code**, **Codex**, and **Antigravity** sessions appear right away, and new activity streams in live.
 
 ---
 
-## What It Shows You
+## Which AI Tools Are Detected Automatically?
 
-| Feature | What it does |
+| AI Tool | Where AgentLog Looks |
 | :--- | :--- |
-| **Loop Detection** | Flags when the same `(producer, type, payload)` repeats 3+ times in a trace |
-| **Failure Streaks** | Detects consecutive errors, non-zero exit codes, `nack`s, and dead-letters |
-| **Hotspots** | Ranks the most frequently touched files, commands, and tools |
-| **Trace Tree** | Groups steps by `trace_id` and indents parent → child causality via `parent_id` |
-| **Live Stream** | Real-time SSE viewer with `type`, `producer`, and `trace_id` filters |
-| **Timing & Gaps** | Shows total trace duration and longest step gap |
+| **Claude Code** | `~/.claude/projects` |
+| **Codex** | `~/.codex/sessions` |
+| **Antigravity** | `~/.gemini/antigravity/brain` |
+
+By default, AgentLog pulls in the latest activity from your 3 most recent sessions per tool, skips old history, and checks for new steps every 2 seconds. Restarting AgentLog won't create duplicate entries.
 
 ---
 
-## CLI
+## The Dashboard
 
-Build the CLI once:
+Open **http://localhost:8080/ui** and you'll see three tabs:
+
+1. **Insights** — The health summary. Shows total steps, errors, **loop warnings**, **failure streaks**, and the **files/commands** your AI used the most. Click any session to jump straight to its timeline.
+2. **Live Stream** — A real-time feed of every action as it happens, with simple search boxes to filter by action, AI tool, or session.
+3. **Trace Tree** — Groups each session together so you can follow what led to what.
+
+---
+
+## Recording Any Command (Optional)
+
+Want to record a terminal command or another AI tool that isn't auto-detected yet?
 
 ```bash
 go build -o agentlog ./cmd/cli
-```
 
-```bash
-# Record any command or agent run into the black box (preserves exit code)
-./agentlog record --topic runs --producer coder -- go test ./...
+# Record a command (saves whether it passed or failed, how long it took, and its output)
+./agentlog record -- go test ./...
 
-# Analyze recorded sessions for loops, failure streaks, and hotspots
+# Print a quick health report in your terminal
 ./agentlog analyze agents
-./agentlog analyze --trace-id ag-123456 agents
-
-# Inspect topics, lag, and traces
-./agentlog topics
-./agentlog info agents
-./agentlog trace agents ag-123456
-
-# Replay or live-tail with filters
-./agentlog replay --offset 0 --limit 20 --type tool_call agents
-./agentlog tail --trace-id ag-123456 agents
-
-# Block until a matching event arrives
-./agentlog await --trace-id tr-1 --type task_completed --timeout 30s tasks
 ```
-
-Set `AGENTLOG_URL` or `AGENTLOG_TOKEN` (or pass `--server`) to target a remote or authenticated server.
 
 ---
 
-## MCP Server (Zero-Dependency stdio)
+## Connect With MCP (Optional)
 
-Give any MCP-compatible coding agent direct access to publish, query, trace, and coordinate through AgentLog:
+If you use an AI tool that supports MCP, you can let it read and log directly to AgentLog:
 
 ```bash
 go build -o agentlog-mcp ./cmd/mcp
 ```
+
+Add this to your MCP settings:
 
 ```json
 {
@@ -115,11 +104,20 @@ go build -o agentlog-mcp ./cmd/mcp
 }
 ```
 
-Tools: `agentlog_topics`, `agentlog_topic_info`, `agentlog_publish`, `agentlog_replay`, `agentlog_trace`, `agentlog_await`, `agentlog_claim`, `agentlog_ack`, and `agentlog_nack`.
+---
+
+## Privacy
+
+- Runs **100% locally** on your machine.
+- Does **not** send your code, prompts, or logs to any external service.
+- Saves everything as simple, readable text files in `./data/topics/` that you can delete anytime.
 
 ---
 
-## Server Flags
+<details>
+<summary><strong>Advanced: Server Flags &amp; Developer API</strong></summary>
+
+### Server Flags
 
 ```bash
 go run ./cmd/server \
@@ -133,64 +131,30 @@ go run ./cmd/server \
   -token ""
 ```
 
-| Flag | Default | Description |
+### HTTP Endpoints
+
+| Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `-port` | `8080` | HTTP listen port |
-| `-data` | `data` | Directory for `.jsonl` topic logs and atomic `.offset` files |
-| `-watch-agents` | `true` | Auto-discover and tail local Claude Code, Codex, and Antigravity logs |
-| `-watch-topic` | `agents` | Target topic for auto-discovered sessions |
-| `-backfill-files` | `3` | Recent session files per agent to backfill on startup |
-| `-backfill-lines` | `25` | Recent lines per backfilled session file |
-| `-sync` | `true` | Call `fsync` after each append |
-| `-token` | `""` | Optional bearer token (env: `AGENTLOG_TOKEN`; `/healthz` and `/ui` exempt) |
+| `GET` | `/ui` | Web dashboard |
+| `GET` | `/healthz` | Health check |
+| `GET` | `/topics` | List recorded streams |
+| `GET` | `/topics/{topic}/analyze` | Loop warnings, failure streaks, hotspots, session stats |
+| `POST` | `/topics/{topic}/events` | Record a custom event |
+| `GET` | `/topics/{topic}/replay` | Read past events as JSONL |
+| `GET` | `/topics/{topic}/subscribe` | Live event stream (SSE) |
+| `GET` | `/topics/{topic}/await` | Wait until a matching event arrives |
 
----
+### Local Development
 
-## Plain `.jsonl` — Always Unix-Friendly
-
-Your data is never locked inside a binary format. Inspect it anytime with standard tools:
-
-```bash
-tail -f data/topics/agents.jsonl | jq .
-```
-
----
-
-## HTTP API
-
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| `GET` | `/ui` | Embedded Flight Recorder Web UI (Insights, Live Stream, Trace Tree) |
-| `GET` | `/healthz` | Liveness probe (always unauthenticated) |
-| `GET` | `/topics` | List all topics with `latest_offset` and `size_bytes` |
-| `GET` | `/topics/{topic}/info` | Topic metadata plus committed `offset` and `lag` per group |
-| `GET` | `/topics/{topic}/analyze` | Loop detection, failure streaks, hotspots, and trace summaries |
-| `POST` | `/topics/{topic}/events` | Publish event (`Idempotency-Key` header or `idempotency_key` field) |
-| `GET` | `/topics/{topic}/replay` | Stream NDJSON (`?offset=`, `?limit=`, `?type=`, `?producer=`, `?trace_id=`) |
-| `GET` | `/topics/{topic}/subscribe` | SSE stream (`?offset=`, `Last-Event-ID`, filters, keepalives, lag catch-up) |
-| `GET` | `/topics/{topic}/await` | Block until a matching event exists/arrives (`?offset=`, `?timeout=`, filters) |
-| `GET/POST` | `/topics/{topic}/groups/{group}/offset` | Get or atomically commit consumer group offset |
-| `POST` | `/topics/{topic}/groups/{group}/claim` | Claim next task with lease (`204` if empty) |
-| `POST` | `/topics/{topic}/groups/{group}/ack` | Acknowledge completed task |
-| `POST` | `/topics/{topic}/groups/{group}/nack` | Release for retry or dead-letter to `<topic>.dlq` |
-
----
-
-## Under the Hood
-
-Pure Go standard library (`go.mod` has zero external dependencies):
-
-- **Storage:** Append-only `.jsonl` files with >64KB payload support, optional `fsync`, and an in-memory sparse `offset → byte_pos` index (every 64 events) for fast seeks.
-- **Reliability:** Atomic write-temp-`fsync`-rename offsets, `Idempotency-Key` deduplication, competing consumer leases with expiry reclaim, retries, and `<topic>.dlq` dead-lettering.
-- **Operations:** Lag-aware SSE fan-out, constant-time bearer auth, JSON `slog` logging, `/healthz`, and graceful `SIGINT`/`SIGTERM` shutdown.
-
-## Development
+Built with the Go standard library (zero external dependencies):
 
 ```bash
 go vet ./...
 go build ./...
 go test -race -v ./...
 ```
+
+</details>
 
 ## Contributing
 

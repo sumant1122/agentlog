@@ -307,20 +307,20 @@
   <div class="layout">
     <aside>
       <div>
-        <h2 class="section-title">Topics</h2>
+        <h2 class="section-title">Sessions / Streams</h2>
         <div id="topicsList" class="mono"></div>
       </div>
       <div>
-        <h2 class="section-title">Consumer Groups</h2>
+        <h2 class="section-title">AI Tools Seen</h2>
         <div id="groupsList" class="mono"></div>
       </div>
     </aside>
 
     <main>
       <div class="toolbar">
-        <input id="filterType" type="text" placeholder="type filter" aria-label="Filter by type" style="width:140px">
-        <input id="filterProducer" type="text" placeholder="producer filter" aria-label="Filter by producer" style="width:140px">
-        <input id="filterTrace" type="text" placeholder="trace_id filter" aria-label="Filter by trace_id" style="width:160px">
+        <input id="filterType" type="text" placeholder="action filter" aria-label="Filter by action" style="width:140px">
+        <input id="filterProducer" type="text" placeholder="tool filter (e.g. codex)" aria-label="Filter by tool" style="width:170px">
+        <input id="filterTrace" type="text" placeholder="session filter" aria-label="Filter by session" style="width:160px">
         <button id="applyFilterBtn" type="button" class="primary">Apply &amp; Stream</button>
         <button id="clearBtn" type="button">Clear view</button>
       </div>
@@ -336,16 +336,16 @@
       <section id="panelTrace" class="panel" role="tabpanel" aria-labelledby="tabTrace" hidden></section>
 
       <details class="publish-box">
-        <summary>Publish event</summary>
+        <summary>Log a custom event</summary>
         <form id="publishForm" class="publish-grid">
-          <input id="pubTopic" type="text" placeholder="topic" required>
-          <input id="pubType" type="text" placeholder="type (e.g. task_created)" required>
-          <input id="pubProducer" type="text" placeholder="producer" value="ui">
-          <input id="pubTrace" type="text" placeholder="trace_id (optional)">
-          <input id="pubParent" type="text" placeholder="parent_id (optional)">
-          <input id="pubKey" type="text" placeholder="idempotency_key (optional)">
-          <button type="submit" class="primary" style="grid-column: span 2">Send Event</button>
-          <textarea id="pubPayload" placeholder='{"hello": "world"}'>{}</textarea>
+          <input id="pubTopic" type="text" placeholder="stream" required>
+          <input id="pubType" type="text" placeholder="action (e.g. step_done)" required>
+          <input id="pubProducer" type="text" placeholder="tool / agent name" value="ui">
+          <input id="pubTrace" type="text" placeholder="session id (optional)">
+          <input id="pubParent" type="text" placeholder="parent step (optional)">
+          <input id="pubKey" type="text" placeholder="dedupe key (optional)">
+          <button type="submit" class="primary" style="grid-column: span 2">Save Event</button>
+          <textarea id="pubPayload" placeholder='{"note": "hello"}'>{}</textarea>
         </form>
         <div id="pubMsg" class="mono" style="font-size:12px;margin-top:6px;color:var(--muted)"></div>
       </details>
@@ -433,13 +433,13 @@
         const info = await res.json();
         const groups = Object.entries(info.groups || {});
         if (!groups.length) {
-          box.appendChild(el("div", "empty", "No committed groups"));
+          box.appendChild(el("div", "empty", "Waiting for activity"));
           return;
         }
         for (const [name, g] of groups) {
           const row = el("div", "group-row");
           row.appendChild(el("span", "", name));
-          row.appendChild(el("span", "badge" + (g.lag > 0 ? " lag" : ""), `off ${g.offset} / lag ${g.lag}`));
+          row.appendChild(el("span", "badge" + (g.lag > 0 ? " lag" : ""), `${g.offset} done · ${g.lag} pending`));
           box.appendChild(row);
         }
       } catch (_) {}
