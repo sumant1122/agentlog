@@ -490,6 +490,58 @@
     .kpi.warn .kpi-value { color: var(--warn); }
     .kpi.err .kpi-value { color: var(--err); }
     .kpi.ok .kpi-value { color: var(--ok); }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); }
+    .scoreboard-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 10px;
+    }
+    .agent-card {
+      background: var(--surface-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .agent-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .agent-metrics {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px 10px;
+      color: var(--muted);
+    }
+    .agent-metrics strong { color: var(--text); font-weight: 600; }
+    .mix-bar {
+      display: flex;
+      height: 12px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--surface-elev);
+      border: 1px solid var(--border);
+      gap: 1px;
+    }
+    .mix-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 9px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .mix-dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 5px;
+    }
 
     /* Cards & Badges */
     .card {
@@ -963,6 +1015,25 @@
       } catch (_) {}
     }
 
+    function formatTokens(n) {
+      if (!n || n <= 0) return "0";
+      if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + "M";
+      if (n >= 1_000) return (n / 1_000).toFixed(1) + "k";
+      return String(n);
+    }
+
+    function formatUSD(v) {
+      if (!v || v <= 0) return "$0.00";
+      if (v < 0.01) return "<$0.01";
+      return "$" + v.toFixed(2);
+    }
+
+    function healthClass(score) {
+      if (score >= 80) return "ok";
+      if (score >= 55) return "warn";
+      return "err";
+    }
+
     async function loadInsights(topic) {
       const panel = $("panelInsights");
       panel.replaceChildren();
@@ -999,17 +1070,94 @@
 
         // KPI Cards
         const kpis = el("div", "kpi-grid");
-        const addKPI = (label, val, cls) => {
+        const addKPI = (label, val, cls, sub) => {
           const k = el("div", "kpi" + (cls ? " " + cls : ""));
           k.appendChild(el("div", "kpi-label", label));
           k.appendChild(el("div", "kpi-value mono", String(val)));
+          if (sub) k.appendChild(el("div", "kpi-sub", sub));
           kpis.appendChild(k);
         };
-        addKPI("Total Steps", rep.total_events, "");
-        addKPI("Sessions", rep.total_traces, "");
-        addKPI("Errors", rep.total_errors, rep.total_errors > 0 ? "err" : "ok");
-        addKPI("Warnings", rep.warnings.length, rep.warnings.length > 0 ? "warn" : "ok");
+        const hs = rep.avg_health_score ?? 100;
+        addKPI("Health Score", `${hs}/100`, healthClass(hs), `${rep.first_try_success_rate ?? 100}% first-try success`);
+        addKPI("Total Steps", rep.total_events, "", `${rep.total_traces} sessions · ${rep.retry_churn_rate ?? 0}% repeat`);
+        const costSub = rep.wasted_tokens > 0
+          ? `${formatTokens(rep.wasted_tokens)} wasted in loops/errors`
+          : `${formatTokens(rep.total_input_tokens)} in · ${formatTokens(rep.total_output_tokens)} out`;
+        addKPI("Est. Cost", formatUSD(rep.estimated_cost_usd), "", rep.total_tokens > 0 ? `${formatTokens(rep.total_tokens)} tok · ${costSub}` : "No token data yet");
+        addKPI("Errors & Warnings", `${rep.total_errors} / ${rep.warnings.length}`, (rep.total_errors || rep.warnings.length) ? "warn" : "ok", rep.max_gap_ms ? `longest pause ${formatDuration(rep.max_gap_ms)}` : "smooth pacing");
         panel.appendChild(kpis);
+
+        // AI Tool Scoreboard
+        if (rep.agent_scoreboard && rep.agent_scoreboard.length) {
+          const sbCard = el("div", "card");
+          const sbh = el("div", "card-header");
+          sbh.appendChild(el("h3", "card-title", "AI Tool Scoreboard"));
+          sbCard.appendChild(sbh);
+          const grid = el("div", "scoreboard-grid");
+          for (const a of rep.agent_scoreboard) {
+            const ac = el("div", "agent-card");
+            const top = el("div", "agent-card-top");
+            top.appendChild(agentBadge(a.agent));
+            top.appendChild(el("span", "badge mono " + healthClass(a.health_score), `${a.health_score}/100`));
+            ac.appendChild(top);
+            const m = el("div", "agent-metrics mono");
+            const addM = (lbl, val) => {
+              const d = el("div", "", lbl + " ");
+              d.appendChild(el("strong", "", String(val)));
+              m.appendChild(d);
+            };
+            addM("sessions", a.sessions);
+            addM("steps", a.events);
+            addM("errors", `${a.error_rate}%`);
+            addM("warnings", a.warnings);
+            if (a.total_tokens > 0) {
+              addM("tokens", formatTokens(a.total_tokens));
+              addM("cost", formatUSD(a.estimated_cost_usd));
+            }
+            ac.appendChild(m);
+            grid.appendChild(ac);
+          }
+          sbCard.appendChild(grid);
+          panel.appendChild(sbCard);
+        }
+
+        // Action Mix Bar
+        const mix = rep.action_mix || {};
+        const mixDefs = [
+          ["read", mix.read || 0, "#38bdf8"],
+          ["edit", mix.edit || 0, "#a78bfa"],
+          ["run", mix.run || 0, "#34d399"],
+          ["search", mix.search || 0, "#fbbf24"],
+          ["message", mix.message || 0, "#818cf8"],
+          ["other", mix.other || 0, "#94a3b8"],
+        ].filter((d) => d[1] > 0);
+        if (mixDefs.length) {
+          const mixTotal = mixDefs.reduce((s, d) => s + d[1], 0);
+          const mixCard = el("div", "card");
+          const mh = el("div", "card-header");
+          mh.appendChild(el("h3", "card-title", "What Your AI Spent Time Doing"));
+          mixCard.appendChild(mh);
+          const bar = el("div", "mix-bar");
+          const legend = el("div", "mix-legend mono");
+          for (const [label, count, color] of mixDefs) {
+            const pct = Math.max(2, Math.round((count / mixTotal) * 100));
+            const seg = el("div", "");
+            seg.style.width = pct + "%";
+            seg.style.background = color;
+            seg.title = `${label}: ${count} (${pct}%)`;
+            bar.appendChild(seg);
+
+            const item = el("span", "");
+            const dot = el("span", "mix-dot");
+            dot.style.background = color;
+            item.appendChild(dot);
+            item.appendChild(document.createTextNode(`${label} ${count} (${pct}%)`));
+            legend.appendChild(item);
+          }
+          mixCard.appendChild(bar);
+          mixCard.appendChild(legend);
+          panel.appendChild(mixCard);
+        }
 
         // Two-column anomalies + hotspots
         const split = el("div", "insights-split");
@@ -1068,14 +1216,17 @@
             const left = el("div", "session-left");
             left.appendChild(el("span", "mono", t.trace_id));
             for (const p of (t.producers || [])) left.appendChild(agentBadge(p));
-            left.appendChild(el("span", "", `${t.events} steps · ${formatDuration(t.duration_ms)}`));
+            left.appendChild(el("span", "", `${t.events} steps · ${formatDuration(t.duration_ms)}` + (t.total_tokens ? ` · ${formatTokens(t.total_tokens)} tok` : "") + (t.max_gap_ms ? ` · pause ${formatDuration(t.max_gap_ms)}` : "")));
             btn.appendChild(left);
 
+            const right = el("div", "session-left");
+            right.appendChild(el("span", "badge mono " + healthClass(t.health_score ?? 100), `${t.health_score ?? 100}/100`));
             let badgeCls = "badge ok";
             let badgeText = "healthy";
             if (t.warnings.length) { badgeCls = "badge warn"; badgeText = `${t.warnings.length} warning`; }
             else if (t.errors) { badgeCls = "badge err"; badgeText = `${t.errors} error`; }
-            btn.appendChild(el("span", badgeCls, badgeText));
+            right.appendChild(el("span", badgeCls, badgeText));
+            btn.appendChild(right);
 
             btn.addEventListener("click", () => {
               $("filterTrace").value = t.trace_id === "(no trace_id)" ? "" : t.trace_id;

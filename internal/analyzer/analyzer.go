@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -14,10 +15,11 @@ import (
 const (
 	loopRepeatThreshold    = 3
 	failureStreakThreshold = 2
+	fileThrashThreshold    = 3
 )
 
 type Warning struct {
-	Kind    string `json:"kind"` // "loop_detected", "failure_streak"
+	Kind    string `json:"kind"` // "loop_detected", "failure_streak", "file_thrashing"
 	TraceID string `json:"trace_id"`
 	Message string `json:"message"`
 	Count   int    `json:"count"`
@@ -28,26 +30,69 @@ type Hotspot struct {
 	Count int    `json:"count"`
 }
 
+type ActionMix struct {
+	Read    int `json:"read"`
+	Edit    int `json:"edit"`
+	Run     int `json:"run"`
+	Search  int `json:"search"`
+	Message int `json:"message"`
+	Other   int `json:"other"`
+}
+
+type AgentStats struct {
+	Agent            string  `json:"agent"`
+	Sessions         int     `json:"sessions"`
+	Events           int     `json:"events"`
+	Errors           int     `json:"errors"`
+	ErrorRate        float64 `json:"error_rate"`
+	Warnings         int     `json:"warnings"`
+	TotalTokens      int64   `json:"total_tokens"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+	HealthScore      int     `json:"health_score"`
+}
+
 type TraceSummary struct {
-	TraceID    string    `json:"trace_id"`
-	Events     int       `json:"events"`
-	Errors     int       `json:"errors"`
-	DurationMS int64     `json:"duration_ms"`
-	MaxGapMS   int64     `json:"max_gap_ms"`
-	Producers  []string  `json:"producers"`
-	Warnings   []Warning `json:"warnings"`
-	FirstTS    int64     `json:"first_ts"`
-	LastTS     int64     `json:"last_ts"`
+	TraceID          string    `json:"trace_id"`
+	Events           int       `json:"events"`
+	Errors           int       `json:"errors"`
+	HealthScore      int       `json:"health_score"`
+	DurationMS       int64     `json:"duration_ms"`
+	AvgGapMS         int64     `json:"avg_gap_ms"`
+	MaxGapMS         int64     `json:"max_gap_ms"`
+	InputTokens      int64     `json:"input_tokens"`
+	OutputTokens     int64     `json:"output_tokens"`
+	CachedTokens     int64     `json:"cached_tokens"`
+	TotalTokens      int64     `json:"total_tokens"`
+	WastedTokens     int64     `json:"wasted_tokens"`
+	EstimatedCostUSD float64   `json:"estimated_cost_usd"`
+	RetryChurnRate   float64   `json:"retry_churn_rate"`
+	Producers        []string  `json:"producers"`
+	Warnings         []Warning `json:"warnings"`
+	FirstTS          int64     `json:"first_ts"`
+	LastTS           int64     `json:"last_ts"`
 }
 
 type Report struct {
-	Topic       string         `json:"topic"`
-	TotalEvents int            `json:"total_events"`
-	TotalTraces int            `json:"total_traces"`
-	TotalErrors int            `json:"total_errors"`
-	Warnings    []Warning      `json:"warnings"`
-	Hotspots    []Hotspot      `json:"hotspots"`
-	Traces      []TraceSummary `json:"traces"`
+	Topic               string         `json:"topic"`
+	TotalEvents         int            `json:"total_events"`
+	TotalTraces         int            `json:"total_traces"`
+	TotalErrors         int            `json:"total_errors"`
+	AvgHealthScore      int            `json:"avg_health_score"`
+	FirstTrySuccessRate float64        `json:"first_try_success_rate"`
+	RetryChurnRate      float64        `json:"retry_churn_rate"`
+	TotalInputTokens    int64          `json:"total_input_tokens"`
+	TotalOutputTokens   int64          `json:"total_output_tokens"`
+	TotalCachedTokens   int64          `json:"total_cached_tokens"`
+	TotalTokens         int64          `json:"total_tokens"`
+	WastedTokens        int64          `json:"wasted_tokens"`
+	EstimatedCostUSD    float64        `json:"estimated_cost_usd"`
+	MaxGapMS            int64          `json:"max_gap_ms"`
+	AvgGapMS            int64          `json:"avg_gap_ms"`
+	ActionMix           ActionMix      `json:"action_mix"`
+	AgentScoreboard     []AgentStats   `json:"agent_scoreboard"`
+	Warnings            []Warning      `json:"warnings"`
+	Hotspots            []Hotspot      `json:"hotspots"`
+	Traces              []TraceSummary `json:"traces"`
 }
 
 func isErrorEvent(e events.Event) bool {
@@ -74,6 +119,91 @@ func isErrorEvent(e events.Event) bool {
 	return false
 }
 
+func asInt64(v interface{}) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	default:
+		return 0
+	}
+}
+
+func extractTokens(e events.Event) (inTok, outTok, cachedTok int64, model string) {
+	m, ok := e.Payload.(map[string]interface{})
+	if !ok {
+		return 0, 0, 0, ""
+	}
+	inTok = asInt64(m["input_tokens"])
+	outTok = asInt64(m["output_tokens"])
+	cachedTok = asInt64(m["cache_read_tokens"])
+	if ms, ok := m["model"].(string); ok {
+		model = strings.ToLower(ms)
+	}
+	return inTok, outTok, cachedTok, model
+}
+
+// Rough per-1M-token USD estimates for local flight-recorder budgeting.
+func estimateCostUSD(model string, inTok, outTok, cachedTok int64) float64 {
+	inRate, outRate := 2.0, 8.0 // sensible blended default
+	switch {
+	case strings.Contains(model, "opus"):
+		inRate, outRate = 15.0, 75.0
+	case strings.Contains(model, "sonnet"), strings.Contains(model, "claude"):
+		inRate, outRate = 3.0, 15.0
+	case strings.Contains(model, "haiku"):
+		inRate, outRate = 0.8, 4.0
+	case strings.Contains(model, "flash"):
+		inRate, outRate = 0.15, 0.60
+	case strings.Contains(model, "gemini"), strings.Contains(model, "pro"):
+		inRate, outRate = 1.25, 5.0
+	case strings.Contains(model, "codex"), strings.Contains(model, "o3"), strings.Contains(model, "gpt-5"):
+		inRate, outRate = 2.5, 10.0
+	}
+	cachedRate := inRate * 0.1
+	cost := (float64(inTok)*inRate + float64(outTok)*outRate + float64(cachedTok)*cachedRate) / 1_000_000.0
+	return cost
+}
+
+func roundUSD(v float64) float64 {
+	return math.Round(v*10000) / 10000
+}
+
+func roundPct(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func classifyAction(e events.Event) string {
+	t := strings.ToLower(e.Type)
+	tool := ""
+	if m, ok := e.Payload.(map[string]interface{}); ok {
+		if s, ok := m["tool"].(string); ok {
+			tool = strings.ToLower(s)
+		}
+		if _, hasCmd := m["command"]; hasCmd {
+			return "run"
+		}
+	}
+	combined := t + " " + tool
+	switch {
+	case strings.Contains(combined, "read") || strings.Contains(combined, "view") || strings.Contains(combined, "cat"):
+		return "read"
+	case strings.Contains(combined, "edit") || strings.Contains(combined, "write") || strings.Contains(combined, "patch"):
+		return "edit"
+	case strings.Contains(combined, "run") || strings.Contains(combined, "bash") || strings.Contains(combined, "shell") || strings.Contains(combined, "exec"):
+		return "run"
+	case strings.Contains(combined, "search") || strings.Contains(combined, "grep") || strings.Contains(combined, "find") || strings.Contains(combined, "glob"):
+		return "search"
+	case strings.Contains(combined, "user") || strings.Contains(combined, "assistant") || strings.Contains(combined, "planner") || strings.Contains(combined, "message"):
+		return "message"
+	default:
+		return "other"
+	}
+}
+
 func payloadFingerprint(e events.Event) string {
 	raw, err := json.Marshal(e.Payload)
 	if err != nil {
@@ -98,19 +228,65 @@ func extractHotspotKey(e events.Event) string {
 	return ""
 }
 
-// Analyze produces a flight-recorder health report across the given events.
+func extractFilePath(e events.Event) string {
+	m, ok := e.Payload.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	for _, field := range []string{"file", "path"} {
+		if v, exists := m[field]; exists {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func computeHealthScore(evCount, errCount, warnCount int, churnRate float64) int {
+	if evCount == 0 {
+		return 100
+	}
+	score := 100.0
+	errRate := float64(errCount) / float64(evCount)
+	score -= errRate * 55.0
+	score -= float64(warnCount) * 12.0
+	score -= (churnRate / 100.0) * 20.0
+	if score < 0 {
+		return 0
+	}
+	if score > 100 {
+		return 100
+	}
+	return int(math.Round(score))
+}
+
+// Analyze produces a flight-recorder health, cost, pacing, and scoreboard report across events.
 func Analyze(topic string, evs []events.Event) Report {
 	report := Report{
-		Topic:       topic,
-		TotalEvents: len(evs),
-		Warnings:    []Warning{},
-		Hotspots:    []Hotspot{},
-		Traces:      []TraceSummary{},
+		Topic:               topic,
+		TotalEvents:         len(evs),
+		AvgHealthScore:      100,
+		FirstTrySuccessRate: 100,
+		AgentScoreboard:     []AgentStats{},
+		Warnings:            []Warning{},
+		Hotspots:            []Hotspot{},
+		Traces:              []TraceSummary{},
 	}
 
 	byTrace := make(map[string][]events.Event)
 	traceOrder := make([]string, 0)
 	hotspotCounts := make(map[string]int)
+
+	type agentAccum struct {
+		stats    AgentStats
+		sessions map[string]struct{}
+	}
+	agentMap := make(map[string]*agentAccum)
+
+	var totalGapSum int64
+	var totalGapCount int64
+	var totalRepeatSteps int
 
 	for _, e := range evs {
 		tid := e.TraceID
@@ -125,9 +301,40 @@ func Analyze(topic string, evs []events.Event) Report {
 		if hk := extractHotspotKey(e); hk != "" {
 			hotspotCounts[hk]++
 		}
+
+		switch classifyAction(e) {
+		case "read":
+			report.ActionMix.Read++
+		case "edit":
+			report.ActionMix.Edit++
+		case "run":
+			report.ActionMix.Run++
+		case "search":
+			report.ActionMix.Search++
+		case "message":
+			report.ActionMix.Message++
+		default:
+			report.ActionMix.Other++
+		}
+
+		agentName := e.Producer
+		if agentName == "" {
+			agentName = "unknown"
+		}
+		acc, ok := agentMap[agentName]
+		if !ok {
+			acc = &agentAccum{
+				stats:    AgentStats{Agent: agentName},
+				sessions: make(map[string]struct{}),
+			}
+			agentMap[agentName] = acc
+		}
+		acc.stats.Events++
+		acc.sessions[tid] = struct{}{}
 	}
 
 	report.TotalTraces = len(traceOrder)
+	healthSum := 0
 
 	for _, tid := range traceOrder {
 		list := byTrace[tid]
@@ -140,11 +347,19 @@ func Analyze(topic string, evs []events.Event) Report {
 		prodSet := make(map[string]struct{})
 		repeatCounts := make(map[string]int)
 		repeatLabel := make(map[string]string)
+		repeatTokens := make(map[string]int64)
+		fileCounts := make(map[string]int)
 		streak := 0
 		maxStreak := 0
 		var prevTS int64
+		var gapSum int64
+		var gapCount int64
 
 		for i, e := range list {
+			agentName := e.Producer
+			if agentName == "" {
+				agentName = "unknown"
+			}
 			if e.Producer != "" {
 				prodSet[e.Producer] = struct{}{}
 			}
@@ -157,16 +372,50 @@ func Analyze(topic string, evs []events.Event) Report {
 				}
 				if i > 0 && prevTS > 0 && e.Timestamp > prevTS {
 					gap := e.Timestamp - prevTS
+					gapSum += gap
+					gapCount++
+					totalGapSum += gap
+					totalGapCount++
 					if gap > summary.MaxGapMS {
 						summary.MaxGapMS = gap
+					}
+					if gap > report.MaxGapMS {
+						report.MaxGapMS = gap
 					}
 				}
 				prevTS = e.Timestamp
 			}
 
-			if isErrorEvent(e) {
+			inTok, outTok, cachedTok, model := extractTokens(e)
+			stepTokens := inTok + outTok + cachedTok
+			stepCost := estimateCostUSD(model, inTok, outTok, cachedTok)
+
+			summary.InputTokens += inTok
+			summary.OutputTokens += outTok
+			summary.CachedTokens += cachedTok
+			summary.TotalTokens += stepTokens
+			summary.EstimatedCostUSD += stepCost
+
+			report.TotalInputTokens += inTok
+			report.TotalOutputTokens += outTok
+			report.TotalCachedTokens += cachedTok
+			report.TotalTokens += stepTokens
+			report.EstimatedCostUSD += stepCost
+
+			if acc, ok := agentMap[agentName]; ok {
+				acc.stats.TotalTokens += stepTokens
+				acc.stats.EstimatedCostUSD += stepCost
+			}
+
+			isErr := isErrorEvent(e)
+			if isErr {
 				summary.Errors++
 				report.TotalErrors++
+				summary.WastedTokens += stepTokens
+				report.WastedTokens += stepTokens
+				if acc, ok := agentMap[agentName]; ok {
+					acc.stats.Errors++
+				}
 				streak++
 				if streak > maxStreak {
 					maxStreak = streak
@@ -178,23 +427,53 @@ func Analyze(topic string, evs []events.Event) Report {
 			fp := fmt.Sprintf("%s|%s|%s", e.Producer, e.Type, payloadFingerprint(e))
 			repeatCounts[fp]++
 			repeatLabel[fp] = fmt.Sprintf("%s/%s", e.Producer, e.Type)
+			repeatTokens[fp] += stepTokens
+
+			if fpPath := extractFilePath(e); fpPath != "" {
+				fileCounts[fpPath]++
+			}
 		}
 
 		if summary.LastTS >= summary.FirstTS && summary.FirstTS > 0 {
 			summary.DurationMS = summary.LastTS - summary.FirstTS
 		}
-
-		for p := range prodSet {
-			summary.Producers = append(summary.Producers, p)
+		if gapCount > 0 {
+			summary.AvgGapMS = gapSum / gapCount
 		}
-		sort.Strings(summary.Producers)
 
+		traceRepeats := 0
 		for fp, count := range repeatCounts {
+			if count > 1 {
+				traceRepeats += count - 1
+			}
 			if count >= loopRepeatThreshold {
 				w := Warning{
 					Kind:    "loop_detected",
 					TraceID: tid,
 					Message: fmt.Sprintf("possible loop: %s repeated %d times", repeatLabel[fp], count),
+					Count:   count,
+				}
+				summary.Warnings = append(summary.Warnings, w)
+				report.Warnings = append(report.Warnings, w)
+				// Count loop tokens as wasted (avoid double counting if already error-flagged).
+				if summary.WastedTokens == 0 && repeatTokens[fp] > 0 {
+					summary.WastedTokens += repeatTokens[fp]
+					report.WastedTokens += repeatTokens[fp]
+				}
+			}
+		}
+		totalRepeatSteps += traceRepeats
+
+		if len(list) > 0 {
+			summary.RetryChurnRate = roundPct(float64(traceRepeats) / float64(len(list)) * 100)
+		}
+
+		for filePath, count := range fileCounts {
+			if count >= fileThrashThreshold {
+				w := Warning{
+					Kind:    "file_thrashing",
+					TraceID: tid,
+					Message: fmt.Sprintf("file touched %d times: %s", count, filePath),
 					Count:   count,
 				}
 				summary.Warnings = append(summary.Warnings, w)
@@ -213,8 +492,45 @@ func Analyze(topic string, evs []events.Event) Report {
 			report.Warnings = append(report.Warnings, w)
 		}
 
+		for p := range prodSet {
+			summary.Producers = append(summary.Producers, p)
+			if acc, ok := agentMap[p]; ok {
+				acc.stats.Warnings += len(summary.Warnings)
+			}
+		}
+		sort.Strings(summary.Producers)
+
+		summary.EstimatedCostUSD = roundUSD(summary.EstimatedCostUSD)
+		summary.HealthScore = computeHealthScore(summary.Events, summary.Errors, len(summary.Warnings), summary.RetryChurnRate)
+		healthSum += summary.HealthScore
+
 		report.Traces = append(report.Traces, summary)
 	}
+
+	if report.TotalEvents > 0 {
+		report.FirstTrySuccessRate = roundPct(float64(report.TotalEvents-report.TotalErrors) / float64(report.TotalEvents) * 100)
+		report.RetryChurnRate = roundPct(float64(totalRepeatSteps) / float64(report.TotalEvents) * 100)
+	}
+	if report.TotalTraces > 0 {
+		report.AvgHealthScore = int(math.Round(float64(healthSum) / float64(report.TotalTraces)))
+	}
+	if totalGapCount > 0 {
+		report.AvgGapMS = totalGapSum / totalGapCount
+	}
+	report.EstimatedCostUSD = roundUSD(report.EstimatedCostUSD)
+
+	for _, acc := range agentMap {
+		acc.stats.Sessions = len(acc.sessions)
+		if acc.stats.Events > 0 {
+			acc.stats.ErrorRate = roundPct(float64(acc.stats.Errors) / float64(acc.stats.Events) * 100)
+		}
+		acc.stats.EstimatedCostUSD = roundUSD(acc.stats.EstimatedCostUSD)
+		acc.stats.HealthScore = computeHealthScore(acc.stats.Events, acc.stats.Errors, acc.stats.Warnings, acc.stats.ErrorRate)
+		report.AgentScoreboard = append(report.AgentScoreboard, acc.stats)
+	}
+	sort.Slice(report.AgentScoreboard, func(i, j int) bool {
+		return report.AgentScoreboard[i].Events > report.AgentScoreboard[j].Events
+	})
 
 	for k, c := range hotspotCounts {
 		report.Hotspots = append(report.Hotspots, Hotspot{Key: k, Count: c})
@@ -229,7 +545,6 @@ func Analyze(topic string, evs []events.Event) Report {
 		report.Hotspots = report.Hotspots[:10]
 	}
 
-	// Put traces with warnings or errors first for immediate triage.
 	sort.SliceStable(report.Traces, func(i, j int) bool {
 		wi := len(report.Traces[i].Warnings)
 		wj := len(report.Traces[j].Warnings)

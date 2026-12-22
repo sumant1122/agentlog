@@ -400,6 +400,9 @@ func normalizeAntigravity(ev events.Event, obj map[string]interface{}) (events.E
 	if outTok, ok := obj["output_tokens"]; ok {
 		payload["output_tokens"] = outTok
 	}
+	if cacheTok, ok := obj["cache_read_tokens"]; ok {
+		payload["cache_read_tokens"] = cacheTok
+	}
 	if ec, ok := obj["exit_code"]; ok {
 		payload["exit_code"] = ec
 	}
@@ -476,6 +479,28 @@ func normalizeCodex(ev events.Event, obj map[string]interface{}) (events.Event, 
 		if cwd, ok := p["cwd"].(string); ok && cwd != "" {
 			payload["cwd"] = cwd
 		}
+		if model, ok := p["model"].(string); ok && model != "" {
+			payload["model"] = model
+		}
+		if inTok, ok := p["input_tokens"]; ok {
+			payload["input_tokens"] = inTok
+		}
+		if outTok, ok := p["output_tokens"]; ok {
+			payload["output_tokens"] = outTok
+		}
+		if info, ok := p["info"].(map[string]interface{}); ok {
+			if last, ok := info["last_token_usage"].(map[string]interface{}); ok {
+				if inTok, ok := last["input_tokens"]; ok {
+					payload["input_tokens"] = inTok
+				}
+				if outTok, ok := last["output_tokens"]; ok {
+					payload["output_tokens"] = outTok
+				}
+				if cacheTok, ok := last["cached_input_tokens"]; ok {
+					payload["cache_read_tokens"] = cacheTok
+				}
+			}
+		}
 	}
 
 	ev.Payload = payload
@@ -494,6 +519,20 @@ func normalizeClaude(ev events.Event, obj map[string]interface{}) (events.Event,
 	if msg, ok := obj["message"].(map[string]interface{}); ok {
 		if role, ok := msg["role"].(string); ok && role != "" {
 			payload["role"] = role
+		}
+		if model, ok := msg["model"].(string); ok && model != "" {
+			payload["model"] = model
+		}
+		if usage, ok := msg["usage"].(map[string]interface{}); ok {
+			if inTok, ok := usage["input_tokens"]; ok {
+				payload["input_tokens"] = inTok
+			}
+			if outTok, ok := usage["output_tokens"]; ok {
+				payload["output_tokens"] = outTok
+			}
+			if cacheTok, ok := usage["cache_read_input_tokens"]; ok {
+				payload["cache_read_tokens"] = cacheTok
+			}
 		}
 		if blocks, ok := msg["content"].([]interface{}); ok && len(blocks) > 0 {
 			for _, b := range blocks {
